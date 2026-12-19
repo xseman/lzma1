@@ -8,7 +8,7 @@ Read `README.md` for the API.
 
 ```sh
 bun run test            # bun test ./src with coverage
-bun run typecheck       # tsc --noEmit && tsc -p tsconfig.tests.json
+bun run typecheck       # bun check, also with tsconfig.tests.json
 bun run fmt             # dprint fmt
 bun run build           # tsc --build into lib/
 bun run bench           # bench/, results in docs/benchmarks.md
