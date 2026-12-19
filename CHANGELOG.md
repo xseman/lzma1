@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.8.1](https://github.com/xseman/lzma1/compare/v0.8.0...v0.8.1) (2026-12-19)
+
+
+### Documentation
+
+* rename CLAUDE.md to AGENTS.md ([1fc3bd3](https://github.com/xseman/lzma1/commit/1fc3bd3ebeb6da02a8fa25686f3f793c6eb1387a))
+
+
+### Build System
+
+* move to Bun 1.5 and TypeScript 7.1.2 ([#64](https://github.com/xseman/lzma1/issues/64)) ([c477ee8](https://github.com/xseman/lzma1/commit/c477ee827ffdc0777422c5563b38af32f9e7cb2f))
+
+
+### Maintenance
+
+* bump xseman/coverage to v0.4.1 ([#65](https://github.com/xseman/lzma1/issues/65)) ([e90808c](https://github.com/xseman/lzma1/commit/e90808ce7b6476d58f798fc491025d25b8afe19e))
+
 ## [0.8.0](https://github.com/xseman/lzma1/compare/v0.7.0...v0.8.0) (2026-11-04)
 
 
