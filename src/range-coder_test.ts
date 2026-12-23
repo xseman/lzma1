@@ -165,3 +165,61 @@ describe("prices", () => {
 		expect(getReverseBitTreePrice(p, 0, 3, 0b101)).toBe(sum);
 	});
 });
+
+/** `RangeEncoder` for direct bits as in XZ for Java: carries wait in `cache` and `cacheSize`. */
+class JavaRangeEncoder {
+	private low = 0n;
+	private range = 0xFFFFFFFFn;
+	private cache = 0n;
+	private cacheSize = 1;
+	private out: number[] = [];
+
+	encodeDirectBits(value: number, count: number): void {
+		while (count > 0) {
+			this.range >>= 1n;
+			if (((value >>> --count) & 1) === 1) this.low += this.range;
+
+			if (this.range < 1n << 24n) {
+				this.range <<= 8n;
+				this.shiftLow();
+			}
+		}
+	}
+
+	take(): number[] {
+		return this.out.splice(0);
+	}
+
+	private shiftLow(): void {
+		const carry = this.low >> 32n;
+
+		if (carry !== 0n || this.low < 0xFF000000n) {
+			this.out.push(Number((this.cache + carry) & 0xFFn));
+			while (--this.cacheSize !== 0) this.out.push(Number((0xFFn + carry) & 0xFFn));
+			this.cache = (this.low >> 24n) & 0xFFn;
+		}
+
+		++this.cacheSize;
+		this.low = (this.low & 0xFFFFFFn) << 8n;
+	}
+}
+
+describe("take()", () => {
+	test("holds back the same bytes for a carry as XZ for Java", () => {
+		const random = createRandom(7);
+
+		for (let i = 0; i < 2_000; i++) {
+			const rc = new RangeEncoder(16);
+			const java = new JavaRangeEncoder();
+
+			for (let j = 0; j < 30; j++) {
+				const count = [1, 7, 8, 16][Math.floor(random() * 4)];
+				const value = [0, 1, 2 ** count - 1, 2 ** count - 2][Math.floor(random() * 4)];
+				rc.encodeDirectBits(value, count);
+				java.encodeDirectBits(value, count);
+
+				expect(Array.from(rc.take())).toEqual(java.take());
+			}
+		}
+	});
+});
