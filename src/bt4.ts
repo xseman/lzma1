@@ -76,15 +76,17 @@ export class BT4 extends LzEncoder {
 
 		const readPos = this.readPos;
 		this.hash.calcHashes(buf, readPos);
-		let delta2 = this.lzPos - this.hash.getHash2Pos();
-		const delta3 = this.lzPos - this.hash.getHash3Pos();
+		const lzPos = this.lzPos;
+		let delta2 = lzPos - this.hash.getHash2Pos();
+		const delta3 = lzPos - this.hash.getHash3Pos();
 		const currentMatch = this.hash.getHash4Pos();
-		this.hash.updateTables(this.lzPos);
+		this.hash.updateTables(lzPos);
 
 		let lenBest = 0;
+		const b0 = buf[readPos];
 
 		// A 2-byte match from the hash table.
-		if (delta2 < this.cyclicSize && buf[readPos - delta2] === buf[readPos]) {
+		if (delta2 < this.cyclicSize && buf[readPos - delta2] === b0) {
 			lenBest = 2;
 			matches.len[0] = 2;
 			matches.dist[0] = delta2 - 1;
@@ -92,7 +94,7 @@ export class BT4 extends LzEncoder {
 		}
 
 		// A 3-byte match, if it's at a different distance.
-		if (delta2 !== delta3 && delta3 < this.cyclicSize && buf[readPos - delta3] === buf[readPos]) {
+		if (delta2 !== delta3 && delta3 < this.cyclicSize && buf[readPos - delta3] === b0) {
 			lenBest = 3;
 			matches.dist[matches.count++] = delta3 - 1;
 			delta2 = delta3;
@@ -113,11 +115,11 @@ export class BT4 extends LzEncoder {
 
 		// Search the tree, inserting the current position on the way.
 		const tree = this.tree;
-		const lzPos = this.lzPos;
 		const cyclicPos = this.cyclicPos;
 		const cyclicSize = this.cyclicSize;
 		const matchLens = matches.len;
 		const matchDists = matches.dist;
+		const end = readPos + matchLenLimit;
 		let count = matches.count;
 		let match = currentMatch;
 		let depth = this.depthLimit;
@@ -141,10 +143,12 @@ export class BT4 extends LzEncoder {
 			const pair = (cyclicPos - delta + (delta > cyclicPos ? cyclicSize : 0)) << 1;
 			const smaller = tree[pair];
 			const larger = tree[pair + 1];
-			let len = Math.min(len0, len1);
+			let len = len0 < len1 ? len0 : len1;
+			let i = readPos + len;
 
-			if (buf[readPos + len - delta] === buf[readPos + len]) {
-				len = getMatchLen(buf, readPos, delta, len + 1, matchLenLimit);
+			if (buf[i - delta] === buf[i]) {
+				while (++i < end && buf[i] === buf[i - delta]) {}
+				len = i - readPos;
 
 				if (len > lenBest) {
 					lenBest = len;
@@ -160,7 +164,7 @@ export class BT4 extends LzEncoder {
 				}
 			}
 
-			if (buf[readPos + len - delta] < buf[readPos + len]) {
+			if (buf[i - delta] < buf[i]) {
 				tree[ptr1] = match;
 				ptr1 = pair + 1;
 				match = larger;
@@ -202,6 +206,7 @@ export class BT4 extends LzEncoder {
 		const lzPos = this.lzPos;
 		const cyclicPos = this.cyclicPos;
 		const cyclicSize = this.cyclicSize;
+		const end = readPos + niceLenLimit;
 		let match = currentMatch;
 		let depth = this.depthLimit;
 		let ptr0 = (cyclicPos << 1) + 1;
@@ -221,10 +226,12 @@ export class BT4 extends LzEncoder {
 			const pair = (cyclicPos - delta + (delta > cyclicPos ? cyclicSize : 0)) << 1;
 			const smaller = tree[pair];
 			const larger = tree[pair + 1];
-			let len = Math.min(len0, len1);
+			let len = len0 < len1 ? len0 : len1;
+			let i = readPos + len;
 
-			if (buf[readPos + len - delta] === buf[readPos + len]) {
-				len = getMatchLen(buf, readPos, delta, len + 1, niceLenLimit);
+			if (buf[i - delta] === buf[i]) {
+				while (++i < end && buf[i] === buf[i - delta]) {}
+				len = i - readPos;
 
 				if (len === niceLenLimit) {
 					tree[ptr1] = smaller;
@@ -233,7 +240,7 @@ export class BT4 extends LzEncoder {
 				}
 			}
 
-			if (buf[readPos + len - delta] < buf[readPos + len]) {
+			if (buf[i - delta] < buf[i]) {
 				tree[ptr1] = match;
 				ptr1 = pair + 1;
 				match = larger;

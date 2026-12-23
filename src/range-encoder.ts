@@ -5,15 +5,15 @@
  * and `RangeEncoderToBuffer.java`, by Lasse Collin and Igor Pavlov.
  *
  * Integer adaptations (see the hazard checklist in `docs/verification.md`):
- * - `low` needs 33 bits (32 bits plus a carry), so it is a regular number;
- *   doubles represent integers up to 2^53 exactly. The carry test uses
- *   division instead of `low >>> 32`.
- * - `range` is an unsigned 32-bit value in a regular number: `<<` is
- *   followed by `>>> 0`, and `(range & TOP_MASK) == 0` becomes an
- *   unsigned `range < TOP_VALUE`.
- * - Bitwise ops on values that may exceed 2^31 are kept off the signed
- *   int32 path (`low`'s 24-bit wrap multiplies by 256 instead of
- *   shifting).
+ * - `low` and `range` are unsigned 32-bit values stored as int32, so that
+ *   all arithmetic is int32: products use `Math.imul`, and comparisons
+ *   apply `>>> 0` first.
+ * - Java's `low` has a 33rd bit, the carry, which waits in `cache` and
+ *   `cacheSize`. Here every byte is written at once, and an addition that
+ *   overflows 32 bits adds its carry to the written bytes.
+ *
+ * The loops that code several bits select by a mask (-1 for a 1 bit) rather
+ * than branch, because the bits are hard to predict.
  */
 
 import {
@@ -31,7 +31,7 @@ const BIT_PRICE_SHIFT_BITS = 4;
 // reversed, which are the prices of a 1 bit, at
 // (bit << 7) | (prob >>> MOVE_REDUCING_BITS). One lookup without the Java
 // code's bit flip was measured faster.
-const bitPrices = createBitPriceTable();
+export const BIT_PRICES = createBitPriceTable();
 
 function createBitPriceTable(): Uint32Array {
 	const prices = createPriceTable();
@@ -71,7 +71,7 @@ export function createPriceTable(): Uint32Array {
 
 export function getBitPrice(prob: number, bit: number): number {
 	// NOTE: Unlike in encodeBit(), here bit must be 0 or 1.
-	return bitPrices[(bit << 7) | (prob >>> MOVE_REDUCING_BITS)];
+	return BIT_PRICES[(bit << 7) | (prob >>> MOVE_REDUCING_BITS)];
 }
 
 export function getBitTreePrice(probs: Probs, offset: number, bits: number, symbol: number): number {
@@ -85,6 +85,38 @@ export function getBitTreePrice(probs: Probs, offset: number, bits: number, symb
 	} while (symbol !== 1);
 
 	return price;
+}
+
+/** Prices of the nodes of the bit tree that `getBitTreePrices` works on. */
+const nodePrices = new Int32Array(1 << 8);
+
+/**
+ * Stores `basePrice + getBitTreePrice(probs, offset, bits, symbol)` for the
+ * symbols 0 to `count - 1` at `prices[start + symbol]`. The symbols share the
+ * nodes near the root, so each node's price is computed once. `bits` is at
+ * most 8.
+ */
+export function getBitTreePrices(probs: Probs, offset: number, bits: number, basePrice: number, prices: Int32Array, start: number, count: number): void {
+	if (count <= 0) {
+		return;
+	}
+
+	const lastLeaf = (1 << bits) + count - 1;
+	nodePrices[1] = basePrice;
+
+	for (let depth = 1; depth < bits; ++depth) {
+		const last = lastLeaf >>> (bits - depth);
+
+		for (let node = 1 << depth; node <= last; ++node) {
+			const parent = node >>> 1;
+			nodePrices[node] = nodePrices[parent] + BIT_PRICES[((node & 1) << 7) | (probs[offset + parent] >>> MOVE_REDUCING_BITS)];
+		}
+	}
+
+	for (let symbol = 0; symbol < count; ++symbol) {
+		const parent = ((1 << bits) + symbol) >>> 1;
+		prices[start + symbol] = nodePrices[parent] + BIT_PRICES[((symbol & 1) << 7) | (probs[offset + parent] >>> MOVE_REDUCING_BITS)];
+	}
 }
 
 export function getReverseBitTreePrice(probs: Probs, offset: number, bits: number, symbol: number): number {
@@ -106,141 +138,291 @@ export function getDirectBitsPrice(count: number): number {
 	return count << BIT_PRICE_SHIFT_BITS;
 }
 
+/** More bits than any method of `RangeEncoder` codes; each writes at most one byte. */
+const BITS_MAX = 32;
+
+/** Added to a probability before the shift that updates it for a 0 bit. */
+const BIT_0_OFFSET = (1 << MOVE_BITS) - 1 - BIT_MODEL_TOTAL;
+
 export class RangeEncoder {
+	/** The low 32 bits of the interval's lower end, as an int32. */
 	private low = 0;
-	private range = 0xFFFFFFFF;
-	private cache = 0;
-	/**
-	 * NOTE: int is OK for LZMA2 because a compressed chunk is not more
-	 * than 64 KiB, but with LZMA1 there is no chunking so in theory
-	 * cacheSize can grow very big. A JS number counts well past 2^32.
-	 */
-	private cacheSize = 1;
+	/** The interval's size, an unsigned 32-bit value stored as an int32. */
+	private range = -1;
 
 	// Instead of the fixed output array of RangeEncoderToBuffer, the
 	// buffer grows on demand and the written bytes are handed out with
 	// take()/finish(), because the compressed size isn't known in advance
 	// here (contract adaptation).
 	private buf: Uint8Array;
-	private size = 0;
+	/** Bytes in `buf`. The last `getPendingSize()` of them may still change. */
+	private size = 1;
+	/** `size` at the latest carry, and the index of the byte it ended in. */
+	private carrySize = 0;
+	private carryEnd = 0;
 
 	constructor(initialCapacity: number) {
 		this.buf = new Uint8Array(Math.max(64, initialCapacity));
 	}
 
 	reset(): void {
+		this.size -= this.getPendingSize();
+		this.ensureCapacity(1);
+		this.buf[this.size++] = 0;
 		this.low = 0;
-		this.range = 0xFFFFFFFF;
-		this.cache = 0x00;
-		this.cacheSize = 1;
+		this.range = -1;
+		this.carrySize = 0;
 	}
 
 	/** Appends bytes that are not range coded, e.g. a header. */
 	writeBytes(bytes: Uint8Array): void {
+		// They go before the pending bytes, which belong to the range coder.
 		this.ensureCapacity(bytes.length);
-		this.buf.set(bytes, this.size);
+		const start = this.size - this.getPendingSize();
+		this.buf.copyWithin(start + bytes.length, start, this.size);
+		this.buf.set(bytes, start);
 		this.size += bytes.length;
+		this.carrySize += bytes.length;
+		this.carryEnd += bytes.length;
 	}
 
-	/** Returns a copy of the output written so far and empties the buffer. */
+	/** Returns a copy of the finished output bytes and removes them from the buffer. */
 	take(): Uint8Array {
-		const bytes = this.buf.slice(0, this.size);
-		this.size = 0;
+		const count = this.size - this.getPendingSize();
+		const bytes = this.buf.slice(0, count);
+		this.buf.copyWithin(0, count, this.size);
+		this.size -= count;
+		this.carrySize -= count;
+		this.carryEnd -= count;
 		return bytes;
 	}
 
 	/** Flushes all pending bytes and returns the rest of the output. */
 	finish(): Uint8Array {
-		for (let i = 0; i < 5; ++i) {
-			this.shiftLow();
+		this.ensureCapacity(4);
+
+		for (let i = 0; i < 4; ++i) {
+			this.buf[this.size++] = this.low >>> 24;
+			this.low <<= 8;
 		}
 
 		return this.size === this.buf.length ? this.buf : this.buf.slice(0, this.size);
 	}
 
-	private writeByte(b: number): void {
-		this.ensureCapacity(1);
-		this.buf[this.size++] = b;
-	}
-
-	private shiftLow(): void {
-		// (int)(low >>> 32), the pending carry: 0 or 1.
-		const lowHi = Math.floor(this.low / 0x100000000);
-
-		if (lowHi !== 0 || this.low < 0xFF000000) {
-			let temp = this.cache;
-
-			do {
-				this.writeByte(temp + lowHi);
-				temp = 0xFF;
-			} while (--this.cacheSize !== 0);
-
-			this.cache = (this.low >>> 24) & 0xFF;
+	/**
+	 * Number of bytes at the end of the buffer that a carry can still change:
+	 * the Java code's `cacheSize`. They are a byte and the 0xFF bytes after it.
+	 */
+	private getPendingSize(): number {
+		if (this.size === this.carrySize) {
+			return this.size - this.carryEnd;
 		}
 
-		++this.cacheSize;
-		// (low & 0x00FFFFFF) << 8, kept exact above 2^31 with * 256.
-		this.low = (this.low & 0x00FFFFFF) * 256;
+		let start = this.size - 1;
+		while (start > this.carrySize && this.buf[start] === 0xFF) {
+			--start;
+		}
+
+		return this.size - start;
+	}
+
+	/** Adds the carry out of `low` to the `size` bytes already written. */
+	private carry(size: number): void {
+		const buf = this.buf;
+		let i = size - 1;
+
+		while (buf[i] === 0xFF) {
+			buf[i--] = 0;
+		}
+
+		++buf[i];
+		this.carrySize = size;
+		this.carryEnd = i;
 	}
 
 	encodeBit(probs: Probs, index: number, bit: number): void {
 		const prob = probs[index];
-		const bound = (this.range >>> BIT_MODEL_TOTAL_BITS) * prob;
+		let range = this.range;
+		const bound = Math.imul(range >>> BIT_MODEL_TOTAL_BITS, prob);
 
 		// NOTE: Any non-zero value for bit is taken as 1.
 		if (bit === 0) {
-			this.range = bound;
+			range = bound;
 			probs[index] = prob + ((BIT_MODEL_TOTAL - prob) >>> MOVE_BITS);
 		} else {
-			this.low += bound;
-			this.range -= bound;
+			const low = (this.low + bound) | 0;
+			this.low = low;
+			if (low >>> 0 < bound >>> 0) this.carry(this.size);
+			range = (range - bound) | 0;
 			probs[index] = prob - (prob >>> MOVE_BITS);
 		}
 
-		if (this.range < TOP_VALUE) {
-			this.range = (this.range << 8) >>> 0;
-			this.shiftLow();
+		if (range >>> 0 < TOP_VALUE) {
+			if (this.size === this.buf.length) this.ensureCapacity(1);
+			this.buf[this.size++] = this.low >>> 24;
+			this.low <<= 8;
+			range <<= 8;
 		}
+
+		this.range = range;
 	}
 
 	encodeBitTree(probs: Probs, offset: number, bits: number, symbol: number): void {
+		if (this.size + BITS_MAX > this.buf.length) this.ensureCapacity(BITS_MAX);
+		const buf = this.buf;
+		let size = this.size;
+		let range = this.range;
+		let low = this.low;
 		let index = 1;
-		let mask = 1 << bits;
 
 		do {
-			mask >>>= 1;
-			const bit = symbol & mask;
-			this.encodeBit(probs, offset + index, bit);
+			const mask = -((symbol >>> --bits) & 1);
+			const probIndex = offset + index;
+			index = (index << 1) - mask;
+			const prob = probs[probIndex];
+			const bound = Math.imul(range >>> BIT_MODEL_TOTAL_BITS, prob);
+			const add = bound & mask;
+			probs[probIndex] = prob - ((prob + (~mask & BIT_0_OFFSET)) >> MOVE_BITS);
+			range = (bound + ((range - bound - bound) & mask)) | 0;
+			low = (low + add) | 0;
+			if (low >>> 0 < add >>> 0) this.carry(size);
 
-			index <<= 1;
-			if (bit !== 0) {
-				index |= 1;
-			}
-		} while (mask !== 1);
+			// 8 if range < TOP_VALUE, else 0: range never falls below 2^16.
+			const shift = Math.clz32(range) & 8;
+			buf[size] = low >>> 24;
+			size += shift >>> 3;
+			low <<= shift;
+			range <<= shift;
+		} while (bits !== 0);
+
+		this.size = size;
+		this.range = range;
+		this.low = low;
 	}
 
 	encodeReverseBitTree(probs: Probs, offset: number, bits: number, symbol: number): void {
+		if (this.size + BITS_MAX > this.buf.length) this.ensureCapacity(BITS_MAX);
+		const buf = this.buf;
+		let size = this.size;
+		let range = this.range;
+		let low = this.low;
 		let index = 1;
-		symbol |= 1 << bits;
 
 		do {
-			const bit = symbol & 1;
+			const mask = -(symbol & 1);
 			symbol >>>= 1;
-			this.encodeBit(probs, offset + index, bit);
-			index = (index << 1) | bit;
-		} while (symbol !== 1);
+			const probIndex = offset + index;
+			index = (index << 1) - mask;
+			const prob = probs[probIndex];
+			const bound = Math.imul(range >>> BIT_MODEL_TOTAL_BITS, prob);
+			const add = bound & mask;
+			probs[probIndex] = prob - ((prob + (~mask & BIT_0_OFFSET)) >> MOVE_BITS);
+			range = (bound + ((range - bound - bound) & mask)) | 0;
+			low = (low + add) | 0;
+			if (low >>> 0 < add >>> 0) this.carry(size);
+
+			const shift = Math.clz32(range) & 8;
+			buf[size] = low >>> 24;
+			size += shift >>> 3;
+			low <<= shift;
+			range <<= shift;
+		} while (--bits !== 0);
+
+		this.size = size;
+		this.range = range;
+		this.low = low;
 	}
 
 	encodeDirectBits(value: number, count: number): void {
-		do {
-			this.range >>>= 1;
-			this.low += this.range & (0 - ((value >>> --count) & 1));
+		if (this.size + BITS_MAX > this.buf.length) this.ensureCapacity(BITS_MAX);
+		const buf = this.buf;
+		let size = this.size;
+		let range = this.range;
+		let low = this.low;
 
-			if (this.range < TOP_VALUE) {
-				this.range = (this.range << 8) >>> 0;
-				this.shiftLow();
-			}
+		do {
+			range >>>= 1;
+			const add = range & -((value >>> --count) & 1);
+			low = (low + add) | 0;
+			if (low >>> 0 < add >>> 0) this.carry(size);
+
+			const shift = Math.clz32(range) & 8;
+			buf[size] = low >>> 24;
+			size += shift >>> 3;
+			low <<= shift;
+			range <<= shift;
 		} while (count !== 0);
+
+		this.size = size;
+		this.range = range;
+		this.low = low;
+	}
+
+	encodeLiteralNormal(probs: Probs, offset: number, curByte: number): void {
+		if (this.size + BITS_MAX > this.buf.length) this.ensureCapacity(BITS_MAX);
+		const buf = this.buf;
+		let size = this.size;
+		let range = this.range;
+		let low = this.low;
+		let symbol = curByte | 0x100;
+
+		do {
+			const mask = -((symbol >>> 7) & 1);
+			const probIndex = offset + (symbol >>> 8);
+			symbol <<= 1;
+			const prob = probs[probIndex];
+			const bound = Math.imul(range >>> BIT_MODEL_TOTAL_BITS, prob);
+			const add = bound & mask;
+			probs[probIndex] = prob - ((prob + (~mask & BIT_0_OFFSET)) >> MOVE_BITS);
+			range = (bound + ((range - bound - bound) & mask)) | 0;
+			low = (low + add) | 0;
+			if (low >>> 0 < add >>> 0) this.carry(size);
+
+			const shift = Math.clz32(range) & 8;
+			buf[size] = low >>> 24;
+			size += shift >>> 3;
+			low <<= shift;
+			range <<= shift;
+		} while (symbol < 0x10000);
+
+		this.size = size;
+		this.range = range;
+		this.low = low;
+	}
+
+	encodeLiteralMatched(probs: Probs, literalOffset: number, curByte: number, matchByte: number): void {
+		if (this.size + BITS_MAX > this.buf.length) this.ensureCapacity(BITS_MAX);
+		const buf = this.buf;
+		let size = this.size;
+		let range = this.range;
+		let low = this.low;
+		let symbol = curByte | 0x100;
+		let offset = 0x100;
+
+		do {
+			matchByte <<= 1;
+			const mask = -((symbol >>> 7) & 1);
+			const probIndex = literalOffset + offset + (matchByte & offset) + (symbol >>> 8);
+			symbol <<= 1;
+			offset &= ~(matchByte ^ symbol);
+			const prob = probs[probIndex];
+			const bound = Math.imul(range >>> BIT_MODEL_TOTAL_BITS, prob);
+			const add = bound & mask;
+			probs[probIndex] = prob - ((prob + (~mask & BIT_0_OFFSET)) >> MOVE_BITS);
+			range = (bound + ((range - bound - bound) & mask)) | 0;
+			low = (low + add) | 0;
+			if (low >>> 0 < add >>> 0) this.carry(size);
+
+			const shift = Math.clz32(range) & 8;
+			buf[size] = low >>> 24;
+			size += shift >>> 3;
+			low <<= shift;
+			range <<= shift;
+		} while (symbol < 0x10000);
+
+		this.size = size;
+		this.range = range;
+		this.low = low;
 	}
 
 	private ensureCapacity(extra: number): void {

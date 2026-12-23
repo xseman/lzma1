@@ -6,7 +6,11 @@
  * by Lasse Collin and Igor Pavlov.
  */
 
-import type { Matches } from "./lz-encoder.js";
+import {
+	getLongMatchLen,
+	getMatchLen,
+	type Matches,
+} from "./lz-encoder.js";
 import {
 	MATCH_LEN_MAX,
 	MATCH_LEN_MIN,
@@ -34,19 +38,29 @@ export class LzmaEncoderFast extends LzmaEncoder {
 
 		this.back = -1;
 
+		const lz = this.lz;
+
 		// Not enough bytes left for a match: encode a literal.
-		const avail = Math.min(this.lz.getAvail(), MATCH_LEN_MAX);
+		const avail = Math.min(lz.getAvail(), MATCH_LEN_MAX);
 		if (avail < MATCH_LEN_MIN) {
 			return 1;
 		}
+
+		const buf = lz.buf;
+		const readPos = lz.getPos();
+		const b0 = buf[readPos];
+		const b1 = buf[readPos + 1];
+		const reps = this.reps;
 
 		// Look for a match at one of the four recent distances.
 		let bestRepLen = 0;
 		let bestRepIndex = 0;
 
 		for (let rep = 0; rep < REPS; ++rep) {
-			const len = this.lz.getMatchLen(0, this.reps[rep], avail);
-			if (len < MATCH_LEN_MIN) continue;
+			const delta = reps[rep] + 1;
+			if (buf[readPos - delta] !== b0 || buf[readPos + 1 - delta] !== b1) continue;
+
+			const len = getLongMatchLen(buf, lz.view, readPos, delta, 2, avail);
 
 			// Long enough: take it.
 			if (len >= this.niceLen) {
@@ -66,8 +80,11 @@ export class LzmaEncoderFast extends LzmaEncoder {
 		let matches = this.matches!;
 
 		if (matches.count > 0) {
-			mainLen = matches.len[matches.count - 1];
-			mainDist = matches.dist[matches.count - 1];
+			const matchLens = matches.len;
+			const matchDists = matches.dist;
+			let count = matches.count;
+			mainLen = matchLens[count - 1];
+			mainDist = matchDists[count - 1];
 
 			if (mainLen >= this.niceLen) {
 				this.back = mainDist + REPS;
@@ -76,13 +93,15 @@ export class LzmaEncoderFast extends LzmaEncoder {
 			}
 
 			// Prefer a one byte shorter match if its distance is much smaller.
-			while (matches.count > 1 && mainLen === matches.len[matches.count - 2] + 1) {
-				if (!changePair(matches.dist[matches.count - 2], mainDist)) break;
+			while (count > 1 && mainLen === matchLens[count - 2] + 1) {
+				if (!changePair(matchDists[count - 2], mainDist)) break;
 
-				--matches.count;
-				mainLen = matches.len[matches.count - 1];
-				mainDist = matches.dist[matches.count - 1];
+				--count;
+				mainLen = matchLens[count - 1];
+				mainDist = matchDists[count - 1];
 			}
+
+			matches.count = count;
 
 			// A 2-byte match with a big distance costs more than two literals.
 			if (mainLen === MATCH_LEN_MIN && mainDist >= 0x80) {
@@ -127,8 +146,16 @@ export class LzmaEncoderFast extends LzmaEncoder {
 
 		// A rep match of almost the same length is cheaper.
 		const limit = Math.max(mainLen - 1, MATCH_LEN_MIN);
+		const nextPos = lz.getPos();
+		const nb0 = buf[nextPos];
+		const nbLast = buf[nextPos + limit - 1];
 		for (let rep = 0; rep < REPS; ++rep) {
-			if (this.lz.getMatchLen(0, this.reps[rep], limit) === limit) {
+			const delta = reps[rep] + 1;
+			if (
+				buf[nextPos - delta] === nb0
+				&& buf[nextPos + limit - 1 - delta] === nbLast
+				&& getMatchLen(buf, nextPos, delta, 1, limit) === limit
+			) {
 				return 1;
 			}
 		}

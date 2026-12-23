@@ -40,6 +40,33 @@ export function getMatchLen(buf: Uint8Array, off: number, delta: number, len: nu
 	return i - off;
 }
 
+/**
+ * `getMatchLen`, comparing four bytes at a time. Faster when the match is
+ * likely to go on for more than a few bytes after `len`.
+ */
+export function getLongMatchLen(buf: Uint8Array, view: DataView, off: number, delta: number, len: number, lenLimit: number): number {
+	const end = off + lenLimit;
+	const wordEnd = end - 3;
+	let i = off + len;
+
+	while (i < wordEnd) {
+		const diff = view.getInt32(i, true) ^ view.getInt32(i - delta, true);
+
+		if (diff !== 0) {
+			// The lowest byte that differs is the first one.
+			return i - off + ((31 - Math.clz32(diff & -diff)) >>> 3);
+		}
+
+		i += 4;
+	}
+
+	while (i < end && buf[i] === buf[i - delta]) {
+		++i;
+	}
+
+	return i - off;
+}
+
 /** Subtracts `offset` from all positions, clamping at zero. */
 export function normalizePositions(positions: Int32Array, offset: number): void {
 	for (let i = 0; i < positions.length; ++i) {
@@ -65,12 +92,14 @@ export abstract class LzEncoder {
 	readonly matchLenMax: number;
 	readonly niceLen: number;
 	readonly buf: Uint8Array;
+	/** The bytes of `buf`, for reading four at once. */
+	readonly view: DataView;
 
 	/** Position of the byte most recently returned by the match finder. */
 	protected readPos = -1;
 	private readLimit = -1;
 	private finishing = false;
-	private writePos = 0;
+	protected writePos = 0;
 	/** Bytes that were skipped because there wasn't enough lookahead yet. */
 	private pendingSize = 0;
 
@@ -89,6 +118,7 @@ export abstract class LzEncoder {
 		}
 
 		this.buf = new Uint8Array(bufSize);
+		this.view = new DataView(this.buf.buffer);
 	}
 
 	/** Prepares the window for a new, independent input. */
