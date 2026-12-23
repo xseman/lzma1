@@ -1576,9 +1576,13 @@ Argument:
   new code adds it at once. Appending `low >>> 24` and shifting is the same step
   in both, so after the final flush the integers are equal.
 - _Same length._ With `n` renormalizations, the old code calls `shiftLow`
-  `n + 5` times. Its first call only fills `cache` and every later one settles
-  one more byte, which with the leading 0 byte makes `n + 5` bytes. The new code
-  writes the 0 byte, `n` bytes, and 4 in `finish()`.
+  `n + 5` times. A call either settles all `cacheSize` bytes it holds back and
+  then holds one new byte, or settles none and holds one more. Either way, the
+  settled bytes plus `cacheSize` grow by one. They start at 0 + 1, for the
+  leading 0 byte in `cache`, so they end at `n + 6`. The first 4 calls of the
+  flush shift all of `low` out, so the last one finds `low = 0` and settles,
+  which leaves `cacheSize = 1` and `n + 5` bytes written. The new code writes the
+  0 byte, `n` bytes, and 4 in `finish()`.
 - _A carry stops inside the pending bytes._ The top of the interval,
   `low + range`, never grows. When a byte is written, `low < 2^32` and
   `range < 2^32`, so the top is below 2 units of the last written byte's place.
