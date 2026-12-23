@@ -137,6 +137,10 @@ function boundaryCells(): CorpusCell[] {
 	cells.push({ id: "optscap-n-bt4-273", input: { builder: "optsCap", size: 24000, seed: 8001 }, cfg: cfg(1 << 20, "normal", "bt4", 273) });
 	cells.push({ id: "optscap-n-bt4-128d1", input: { builder: "optsCap", size: 24000, seed: 8001 }, cfg: cfg(1 << 20, "normal", "bt4", 128, 1) });
 
+	// Literals so cheap that one can win although its first bit alone nearly
+	// reaches the price to beat, where the optimum search skips it.
+	cells.push({ id: "skewed-n-bt4-64", input: { builder: "skewed", size: 2000, seed: 7413 }, cfg: normal64 });
+
 	// Dictionary/input-size boundaries: input below, at, and above the
 	// dictionary size, at the minimum (4096) and a 2^n + 2^(n-1) size.
 	for (const size of [4095, 4096, 4097, 12000]) {

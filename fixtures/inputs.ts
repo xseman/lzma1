@@ -174,7 +174,19 @@ export function optsCap(size: number, seed: number): Uint8Array<ArrayBuffer> {
 	return output;
 }
 
-export const BUILDERS = { mixed, runs, longDist, repCycle, optsCap };
+/**
+ * Independent bytes from a small alphabet, the lowest ones by far the most
+ * common, so that a literal often costs little more than its first bit.
+ */
+export function skewed(size: number, seed: number): Uint8Array<ArrayBuffer> {
+	const randomBelow = makeRng(seed);
+	const output = new Uint8Array(size);
+	for (let i = 0; i < size; i++) output[i] = Math.min(randomBelow(8), randomBelow(8), randomBelow(8));
+
+	return output;
+}
+
+export const BUILDERS = { mixed, runs, longDist, repCycle, optsCap, skewed };
 
 export type BuilderName = keyof typeof BUILDERS;
 
