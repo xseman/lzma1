@@ -104,8 +104,9 @@ translation:
   `getInstance` moved to `createEncoder`; `Matches` on `Int32Array`;
   `MatchLength.getLen` is the module function `getMatchLen` with the same
   byte-loop semantics, without the Java code's word-at-a-time `src9` variant;
-  the two `getByte`/`getMatchLen` overloads are `getByte`/`getByteAt` and a
-  merged `getMatchLen(forward, dist, lenLimit)`; a known input size caps the
+  `getByte(forward, backward)` is not ported, because the encoders read `buf`
+  directly; the two `getMatchLen` overloads are a merged
+  `getMatchLen(forward, dist, lenLimit)`; a known input size caps the
   buffer (bound in the hazard checklist); `reset()` is added for pooled reuse;
   `setFlushing`, `copyUncompressed`, `setPresetDict` and `verifyMatches` are
   dropped with the streaming/LZMA2 scope; asserts are dropped.
@@ -774,7 +775,7 @@ without a limit fails the same way under a limit nothing reaches.
     (`readPos >= buf.length - keepSizeAfter` is never reached), exactly as in
     the Java code, whose larger buffer does not move either; positions are
     absolute in both. Writes are clamped by `fillWindow` to the buffer. Every
-    read (`getByte`, `getByteAt`, `getMatchLen`, the match finders'
+    read (`getByte`, `getMatchLen`, the match finders'
     `buf[readPos ± ...]`) addresses written data at a distance the Java code
     also reads, and reads ahead at most `lenLimit <= avail` bytes, so it stays
     below `writePos <= buf.length`. `getMatchLen` is the byte loop, and
@@ -1262,7 +1263,8 @@ same arguments in the same order.
 Change, in `lzma-encoder.ts` and `lzma-encoder-normal.ts`:
 
 1. The distance part of `getMatchAndLenPrice` moves into
-   `getDistPrice(distState, dist)`, which `getMatchAndLenPrice` now calls.
+   `getDistPrice(distState, dist)`. With its last caller gone (item 3),
+   `getMatchAndLenPrice` was later deleted.
 2. `calcNormalMatchPrices` hoists its reads as the previous entry does, plus
    `this.matches` and its `len` and `dist` arrays, and reads `matches.count`
    once, after the block that shortens the matches.

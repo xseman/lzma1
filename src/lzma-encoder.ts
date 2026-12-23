@@ -393,12 +393,6 @@ export abstract class LzmaEncoder extends LzmaCoder {
 			+ this.alignPrices[dist & ALIGN_MASK];
 	}
 
-	getMatchAndLenPrice(normalMatchPrice: number, dist: number, len: number, posState: number): number {
-		return normalMatchPrice
-			+ this.matchLenEncoder.getPrice(len, posState)
-			+ this.getDistPrice(getDistState(len), dist);
-	}
-
 	private updateDistPrices(): void {
 		this.distPriceCount = DIST_PRICE_UPDATE_INTERVAL;
 

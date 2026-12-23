@@ -188,11 +188,6 @@ export abstract class LzEncoder {
 		return this.buf[this.readPos - backward];
 	}
 
-	/** Byte `backward` positions before `forward` bytes after the read position. */
-	getByteAt(forward: number, backward: number): number {
-		return this.buf[this.readPos + forward - backward];
-	}
-
 	/** Length of the match at distance `dist` starting `forward` bytes ahead. */
 	getMatchLen(forward: number, dist: number, lenLimit: number): number {
 		return getMatchLen(this.buf, this.readPos + forward, dist + 1, 0, lenLimit);
