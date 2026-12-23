@@ -4,11 +4,15 @@
  * Ported from XZ for Java (0BSD), `src/org/tukaani/xz/rangecoder/RangeDecoder.java`
  * and `RangeDecoderFromStream.java`, by Lasse Collin and Igor Pavlov.
  *
- * Integer adaptations: `range` and `code` are unsigned 32-bit values in
- * regular numbers (`<<` followed by `>>> 0`), so `Integer.compareUnsigned`
- * becomes a plain `<`, and `(range & TOP_MASK) == 0` becomes `range <
- * TOP_VALUE`. In `decodeDirectBits`, `(code - range) >>> 31` wraps to the
- * same 32-bit pattern as Java's int subtraction.
+ * Integer adaptations: `range` and `code` are int32 values, as in the Java
+ * code: `| 0` wraps a difference, and `Math.imul` a product.
+ * `Integer.compareUnsigned` becomes `<` between two `>>> 0` values, which
+ * engines compile to one unsigned comparison, and `(range & TOP_MASK) == 0`
+ * becomes `range >>> 24 === 0`.
+ *
+ * `LzmaDecoder` decodes its bits in place, on local copies of the fields,
+ * and uses only `normalize` here. The other methods are the Java code's
+ * reference for it.
  *
  * Contract adaptations: instead of an input stream, the input arrives in
  * chunks (`setInput`) and running out of it throws, so a truncated stream
@@ -23,7 +27,6 @@ import {
 	BIT_MODEL_TOTAL_BITS,
 	MOVE_BITS,
 	type Probs,
-	TOP_VALUE,
 } from "./range-coder.js";
 
 /** Number of bytes the range decoder reads on initialization. */
@@ -40,10 +43,17 @@ export const RANGE_DECODER_INIT_SIZE = 5;
  */
 export const INPUT_MARGIN = 64;
 
+/**
+ * The input before any has arrived. It is shared, because allocating empty
+ * arrays is a measurable part of decompressing a small input.
+ */
+export const EMPTY_INPUT = new Uint8Array(0);
+
 export class RangeDecoder {
+	/** An unsigned 32-bit value held as int32, like `code`. */
 	range = 0;
 	code = 0;
-	input: Uint8Array = new Uint8Array(0);
+	input: Uint8Array = EMPTY_INPUT;
 	/** Position of the next unread input byte. */
 	pos = 0;
 
@@ -55,10 +65,10 @@ export class RangeDecoder {
 			throw new Error("Corrupted input: invalid range coder header");
 		}
 
-		this.range = 0xFFFFFFFF;
+		this.range = 0xFFFFFFFF | 0;
 		this.code = 0;
 		for (let i = 1; i < RANGE_DECODER_INIT_SIZE; ++i) {
-			this.code = ((this.code << 8) | this.readByte()) >>> 0;
+			this.code = (this.code << 8) | this.readByte();
 		}
 
 		if (this.code === this.range) {
@@ -85,9 +95,9 @@ export class RangeDecoder {
 	}
 
 	normalize(): void {
-		if (this.range < TOP_VALUE) {
-			this.code = ((this.code << 8) | this.readByte()) >>> 0;
-			this.range = (this.range << 8) >>> 0;
+		if (this.range >>> 24 === 0) {
+			this.code = (this.code << 8) | this.readByte();
+			this.range <<= 8;
 		}
 	}
 
@@ -95,16 +105,16 @@ export class RangeDecoder {
 		this.normalize();
 
 		const prob = probs[index];
-		const bound = (this.range >>> BIT_MODEL_TOTAL_BITS) * prob;
+		const bound = Math.imul(this.range >>> BIT_MODEL_TOTAL_BITS, prob);
 		let bit: number;
 
-		if (this.code < bound) {
+		if (this.code >>> 0 < bound >>> 0) {
 			this.range = bound;
 			probs[index] = prob + ((BIT_MODEL_TOTAL - prob) >>> MOVE_BITS);
 			bit = 0;
 		} else {
-			this.range -= bound;
-			this.code -= bound;
+			this.range = (this.range - bound) | 0;
+			this.code = (this.code - bound) | 0;
 			probs[index] = prob - (prob >>> MOVE_BITS);
 			bit = 1;
 		}
@@ -146,7 +156,7 @@ export class RangeDecoder {
 			// 1 when code < range as 32-bit values (the subtraction wraps
 			// to the same bit pattern as Java's int arithmetic).
 			const t = (this.code - this.range) >>> 31;
-			this.code = (this.code - (this.range & (t - 1))) >>> 0;
+			this.code = (this.code - (this.range & (t - 1))) | 0;
 			result = (result << 1) | (1 - t);
 		} while (--count !== 0);
 

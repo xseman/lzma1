@@ -96,6 +96,7 @@ export interface LzmaEncoderConfig {
 }
 
 export abstract class LzmaEncoder extends LzmaCoder {
+	readonly state = new State();
 	private rc: RangeEncoder;
 	readonly lz: LzEncoder;
 	readonly literalEncoder: LiteralEncoder;
@@ -170,6 +171,7 @@ export abstract class LzmaEncoder extends LzmaCoder {
 
 	override reset(): void {
 		super.reset();
+		this.state.reset();
 		this.matchLenEncoder.reset();
 		this.repLenEncoder.reset();
 		this.distPriceCount = 0;

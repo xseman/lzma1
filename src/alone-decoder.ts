@@ -23,6 +23,7 @@ import {
 	OutputLimitError,
 } from "./output-limit.js";
 import {
+	EMPTY_INPUT,
 	INPUT_MARGIN,
 	RANGE_DECODER_INIT_SIZE,
 	RangeDecoder,
@@ -45,7 +46,7 @@ export class AloneDecoder {
 	private lzma: LzmaDecoder | null = null;
 	private lz: LzDecoder | null = null;
 	/** Unconsumed input carried over to the next `write()`. */
-	private pending: Uint8Array = new Uint8Array(0);
+	private pending: Uint8Array = EMPTY_INPUT;
 	private rcStarted = false;
 	private done = false;
 	/** Set when `decodeInMemory` stopped before the end of the stream. */
@@ -210,7 +211,7 @@ export class AloneDecoder {
 		}
 
 		if (this.done) {
-			this.pending = new Uint8Array(0);
+			this.pending = EMPTY_INPUT;
 			this.release();
 		} else {
 			this.pending = input.slice(rc.pos);
