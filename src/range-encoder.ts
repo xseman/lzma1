@@ -165,15 +165,6 @@ export class RangeEncoder {
 		this.buf = new Uint8Array(Math.max(64, initialCapacity));
 	}
 
-	reset(): void {
-		this.size -= this.getPendingSize();
-		this.ensureCapacity(1);
-		this.buf[this.size++] = 0;
-		this.low = 0;
-		this.range = -1;
-		this.carrySize = 0;
-	}
-
 	/** Appends bytes that are not range coded, e.g. a header. */
 	writeBytes(bytes: Uint8Array): void {
 		// They go before the pending bytes, which belong to the range coder.

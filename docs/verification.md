@@ -75,7 +75,8 @@ translation:
   bounded number; "Range encoder in int32 with immediate carries" replaces it and
   `shiftLow`. The fixed output buffer plus
   `ArrayCache` is a growable buffer with `writeBytes`/`take`/`finish`, and
-  `finish` returns the bytes instead of `bufPos`.
+  `finish` returns the bytes instead of `bufPos`. `reset` is not ported, because
+  each input gets a new `RangeEncoder`.
 - **range-decoder.ts** (`RangeDecoder.java`, `RangeDecoderFromStream.java`):
   `normalize`, `decodeBit`, `decodeBitTree`, `decodeReverseBitTree`,
   `decodeDirectBits`. `Integer.compareUnsigned(code, bound) < 0` is a plain `<`
@@ -1584,8 +1585,8 @@ Change, in `range-encoder.ts` and `lzma-encoder.ts`:
    `encodeBitTree` with 8 bits for unmatched literals, replace the loops of
    `LiteralSubencoder`, which is gone.
 4. `buf` starts with the 0 byte that the Java code's initial `cache` becomes.
-   `take()` keeps back the last `getPendingSize()` bytes, `writeBytes()` inserts
-   before them and `reset()` drops them.
+   `take()` keeps back the last `getPendingSize()` bytes and `writeBytes()` inserts
+   before them. `reset()`, which had no callers, is gone.
 
 Argument:
 
@@ -1634,7 +1635,7 @@ Argument:
   output and is overwritten or cut off.
 - _Bounds._ Each multi-bit method first makes room for 32 bytes. None codes more
   than 26 bits, and each bit writes at most one byte past `size`. `encodeBit`,
-  `writeBytes`, `reset` and `finish` make room for what they write. The larger
+  `writeBytes` and `finish` make room for what they write. The larger
   first allocation in `alone-encoder.ts` only avoids growing for tiny inputs.
 - _Bit trees._ `encodeBitTree` keeps the tree index and the bits left to code in
   one number. With `n` bits, `n <= 8` at every call, and a symbol `s < 2^n`, it
