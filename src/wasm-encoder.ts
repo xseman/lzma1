@@ -41,12 +41,14 @@ const MAX_POS = 0x7FFFFFFF;
 /** Larger inputs would need more than wasm's 4 GiB of memory. */
 const MAX_INPUT_SIZE = 1 << 28;
 
-/** An encoder with more memory isn't kept for the next call. */
-const REUSE_MAX_BYTES = 1 << 24;
+/** An encoder with more memory is kept only until it is garbage collected. */
+const KEEP_MAX_BYTES = 1 << 24;
 
 let wasmModule: WebAssembly.Module | undefined;
 let unavailable = false;
 let reusable: Encoder | undefined;
+// Without reuse, Node.js piled up gigabytes of dropped memories in a loop.
+let reusableLarge: WeakRef<Encoder> | undefined;
 
 /**
  * Compresses `data`, or returns `undefined` if the options need the
@@ -68,7 +70,8 @@ export function compressWithWasm(data: Uint8Array, options: ResolvedOptions): Ui
 	try {
 		return encode(wasmModule, data, options);
 	} catch {
-		reusable = undefined;
+		// Out of memory, or the output didn't fit. The TypeScript encoder can
+		// still compress the input, and the next call may succeed.
 		return undefined;
 	}
 }
@@ -81,8 +84,9 @@ function encode(module: WebAssembly.Module, data: Uint8Array, options: ResolvedO
 	const sizeClass = 2 ** Math.ceil(Math.log2(Math.max(data.length, 64)));
 	const key = `${options.matchFinder},${dictSize},${sizeClass}`;
 
-	let encoder = reusable;
+	let encoder = reusable ?? reusableLarge?.deref();
 	reusable = undefined;
+	reusableLarge = undefined;
 	const fresh = encoder?.key !== key || encoder.exports.getLzPos() > MAX_POS - 2 * (dictSize + 1) - data.length;
 	if (encoder === undefined || fresh) {
 		encoder = layOut(encoder?.exports ?? instantiate(module), key, hash4Size, (isHc4 ? 4 : 8) * (dictSize + 1), sizeClass);
@@ -99,8 +103,10 @@ function encode(module: WebAssembly.Module, data: Uint8Array, options: ResolvedO
 	result.set(encodeHeader({ lc, lp, pb, dictSize, uncompressedSize: data.length }));
 	result.set(new Uint8Array(buffer, output, size), HEADER_SIZE);
 
-	if (buffer.byteLength <= REUSE_MAX_BYTES) {
+	if (buffer.byteLength <= KEEP_MAX_BYTES) {
 		reusable = encoder;
+	} else {
+		reusableLarge = new WeakRef(encoder);
 	}
 
 	return result;

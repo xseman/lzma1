@@ -35,6 +35,19 @@ describe("compressWithWasm()", () => {
 		expect(compressWithWasm(new Uint8Array(100), resolveOptions({ endMarker: true }))).toBeUndefined();
 	});
 
+	test("reuses an encoder that is too large to keep", () => {
+		const script = `let instances = 0;
+			const { Instance } = WebAssembly;
+			WebAssembly.Instance = class { constructor(module) { ++instances; return new Instance(module); } };
+			const { compress } = await import(${JSON.stringify(INDEX)});
+			for (let i = 0; i < 3; ++i) compress(new Uint8Array(2 << 20));
+			console.log(instances);`;
+
+		const result = spawnSync(process.execPath, ["-e", script], { encoding: "utf8" });
+
+		expect(result.stdout).toBe("1\n");
+	});
+
 	test.each([
 		["is missing", "delete globalThis.WebAssembly"],
 		["is blocked", "WebAssembly.Module = class { constructor() { throw new WebAssembly.CompileError('blocked'); } }"],
