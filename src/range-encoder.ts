@@ -74,27 +74,14 @@ export function getBitPrice(prob: number, bit: number): number {
 	return BIT_PRICES[(bit << 7) | (prob >>> MOVE_REDUCING_BITS)];
 }
 
-export function getBitTreePrice(probs: Probs, offset: number, bits: number, symbol: number): number {
-	let price = 0;
-	symbol |= 1 << bits;
-
-	do {
-		const bit = symbol & 1;
-		symbol >>>= 1;
-		price += getBitPrice(probs[offset + symbol], bit);
-	} while (symbol !== 1);
-
-	return price;
-}
-
 /** Prices of the nodes of the bit tree that `getBitTreePrices` works on. */
 const nodePrices = new Int32Array(1 << 8);
 
 /**
- * Stores `basePrice + getBitTreePrice(probs, offset, bits, symbol)` for the
- * symbols 0 to `count - 1` at `prices[start + symbol]`. The symbols share the
- * nodes near the root, so each node's price is computed once. `bits` is at
- * most 8.
+ * Stores `basePrice` plus the price of coding `symbol` in a tree of `bits`
+ * bits, at most 8, at `prices[start + symbol]` for the symbols 0 to
+ * `count - 1`. The symbols share the nodes near the root, so each node's price
+ * is computed once.
  */
 export function getBitTreePrices(probs: Probs, offset: number, bits: number, basePrice: number, prices: Int32Array, start: number, count: number): void {
 	if (count <= 0) {

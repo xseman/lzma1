@@ -16,7 +16,7 @@ import { RangeDecoder } from "./range-decoder.js";
 import {
 	createPriceTable,
 	getBitPrice,
-	getBitTreePrice,
+	getBitTreePrices,
 	getDirectBitsPrice,
 	getReverseBitTreePrice,
 	RangeEncoder,
@@ -223,13 +223,27 @@ describe("prices", () => {
 		expect(getBitPrice(likelyZero, 0)).toBeLessThan(getBitPrice(1500, 0));
 	});
 
-	test("bit tree prices sum the prices of their bits", () => {
+	test.each([0, 1, 5, 8])("bit tree prices sum the prices of their bits: %i symbols", (count) => {
 		// A 3-bit tree has 8 leaves.
+		const p = Uint16Array.from([0, 100, 400, 700, 1000, 1300, 1600, 1900]);
+		const prices = new Int32Array(10).fill(-1);
+		const expected = prices.slice();
+
+		for (let symbol = 0; symbol < count; ++symbol) {
+			const [high, middle, low] = [symbol >>> 2, (symbol >>> 1) & 1, symbol & 1];
+			expected[1 + symbol] = 50 + getBitPrice(p[1], high) + getBitPrice(p[2 | high], middle) + getBitPrice(p[4 | symbol >>> 1], low);
+		}
+
+		getBitTreePrices(p, 0, 3, 50, prices, 1, count);
+
+		expect(prices).toEqual(expected);
+	});
+
+	test("reverse bit tree prices sum the prices of their bits", () => {
 		const p = probs(8);
 		const bitPrices = [1, 0, 1].map((bit) => getBitPrice(PROB_INIT, bit));
 		const sum = bitPrices.reduce((a, b) => a + b);
 
-		expect(getBitTreePrice(p, 0, 3, 0b101)).toBe(sum);
 		expect(getReverseBitTreePrice(p, 0, 3, 0b101)).toBe(sum);
 	});
 });

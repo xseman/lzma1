@@ -1667,8 +1667,9 @@ Change, in `range-encoder.ts` and `lzma-encoder.ts`:
    directly: `prob >>> 4` for a 0 bit, `128 | (prob >>> 4)` for a 1 bit.
 2. `distSlotPrices` and `fullDistPrices` are flat arrays with rows of 64 and 128
    entries, one row per distance state.
-3. `getBitTreePrices` fills the tables of slot and length prices. It computes the
-   price of each node once, instead of once per symbol below it.
+3. `getBitTreePrices` replaces `getBitTreePrice` and fills the tables of slot and
+   length prices. It computes the price of each node once, instead of once per
+   symbol below it.
 4. `LiteralEncoder.getPrice` contains the two loops of `LiteralSubencoder`,
    unrolled.
 
