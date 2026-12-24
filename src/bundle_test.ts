@@ -12,14 +12,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { WASM_DECODER } from "./wasm-decoder-binary.js";
+import { WASM_ENCODER } from "./wasm-encoder-binary.js";
+
 const INDEX = fileURLToPath(new URL("index.ts", import.meta.url));
 
 // Text only raw decoding contains. Minifiers keep strings and property names.
 const RAW = ["KiB of memory would be needed", "memoryLimitKb"];
 const LZMA2 = ["LZMA2", "getMemoryUsageKb"];
-
-// The start of every base64 encoded WebAssembly module.
-const WASM = "AGFzbQ";
 
 // Text only the `.lzma` decoder in `alone-decoder.ts` contains.
 const ALONE = ["end marker before the declared size"];
@@ -57,12 +57,15 @@ describe("tree shaking", () => {
 		}
 	});
 
-	test("keeps the WebAssembly encoder only in an app that imports compress", async () => {
-		const [compressing, streaming, decompressing] = await Promise.all([["compress"], ["Compress"], ["decompress"]].map(bundle));
+	test.each([
+		[["compress"], true, false],
+		[["decompress"], false, true],
+		[["Compress", "Decompress", "decompressRawLzma2"], false, false],
+	])("keeps only the WebAssembly modules that %p use", async (names, hasEncoder, hasDecoder) => {
+		const code = await bundle(names);
 
-		expect(compressing).toContain(WASM);
-		expect(streaming).not.toContain(WASM);
-		expect(decompressing).not.toContain(WASM);
+		expect(code.includes(WASM_ENCODER)).toBe(hasEncoder);
+		expect(code.includes(WASM_DECODER)).toBe(hasDecoder);
 	});
 
 	test("keeps raw LZMA1 decoding and leaves LZMA2 out of an app that imports decompressRawLzma1", async () => {

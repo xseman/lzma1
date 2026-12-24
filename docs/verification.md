@@ -1816,3 +1816,47 @@ output:
 - _Output bounds._ The output is the last block in memory. An output larger than
   its block runs past the end of memory and traps, or stays in unused memory.
   The caller then uses the TypeScript encoder, or gets the correct bytes.
+
+### One-shot decompression in WebAssembly (prototype)
+
+Change: `wasm/decoder.ts` is a second port of the LZMA decoder, written in
+AssemblyScript. `decompress()`, `decompressString()`, `decompressRawLzma1()`, the
+same methods of `LZMA`, and the async forms without a progress callback use it
+through `src/wasm-decoder.ts` for inputs from 1 KiB to 256 MiB. Streams, LZMA2,
+and any failure use the TypeScript decoder.
+
+Argument:
+
+- _Errors._ The WebAssembly decoder never reports one. If it can't finish a
+  stream within the limits, the TypeScript decoder decodes the whole input again
+  and throws. So it is enough that the WebAssembly decoder accepts only what the
+  TypeScript decoder accepts, with the same output.
+- _Truncated input._ `inPos` never decreases, and a stream is accepted only with
+  `inPos <= inEnd`. So no accepted stream used a byte past the input. The bytes
+  read there are in the same memory, because the output block follows the input
+  and is longer than one run of the loops can read: `decode` and `decodeLiterals`
+  check `inPos` before each symbol, which reads less than `INPUT_MARGIN` bytes.
+- _End of the stream._ `decode` makes the checks of `AloneDecoder.decode`. At the
+  declared size, the code is 0 after normalizing, or one end marker follows and
+  then the code is 0. An end marker is accepted earlier only for an unknown size or
+  with `tolerateEarlyEndMarker`.
+- _Distances._ The output never wraps, so a match is valid if its distance is
+  below the output size and the dictionary size, which is at least 4 KiB as in
+  `AloneDecoder.start`. There, `LzDecoder` compares with the output size until its
+  buffer wraps, and then with the buffer's length. That is the dictionary size,
+  unless the declared size or the limit is smaller, and then no accepted output is
+  longer than the buffer.
+- _Pausing._ `decode` stops for a larger output only between symbols. All its
+  state is in globals and in memory, below the output's end, so it continues after
+  the memory grows, and in another instance after `save()`, a copy and
+  `restore()`.
+- _Output bounds._ A symbol starts at least 280 bytes before the end of the output
+  block, and writes at most 273 bytes and 7 more.
+- _Overlapping copies._ In `repeat`, a copy of 8 bytes at a distance `d < 8`
+  writes `d` right bytes. The next one starts `d` further at twice the distance,
+  so it has the same source, which now repeats for `2 * d` bytes. From distance 8
+  on, a copy doesn't overlap its source.
+- _Bits without branches._ `clz(range) & 8` is 8 exactly if `range < 2^24`, because
+  `range` is at least 2^16, as in the range encoder's entry. The next input byte is
+  masked with 0 or 0xFFFFFFFF. For the update of a 1 bit, `(31 - prob) >> 5`
+  rounds down, which is `-(prob >>> 5)`.

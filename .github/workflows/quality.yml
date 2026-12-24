@@ -58,10 +58,10 @@ jobs:
             - name: install
               run: bun install
 
-            - name: compare the WebAssembly binary with its source
+            - name: compare the WebAssembly binaries with their source
               run: |
                   bun run wasm
-                  git diff --exit-code -- src/wasm-encoder-binary.ts
+                  git diff --exit-code -- src/wasm-encoder-binary.ts src/wasm-decoder-binary.ts
 
             - name: typecheck
               run: bun run typecheck
