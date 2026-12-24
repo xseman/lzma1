@@ -6,6 +6,7 @@ on:
             - master
         paths:
             - "src/**"
+            - "wasm/**"
             - "package.json"
             - "tsconfig.json"
             - "tsconfig.tests.json"
@@ -20,6 +21,7 @@ on:
             - master
         paths:
             - "src/**"
+            - "wasm/**"
             - "package.json"
             - "tsconfig.json"
             - "tsconfig.tests.json"
@@ -55,6 +57,11 @@ jobs:
 
             - name: install
               run: bun install
+
+            - name: compare the WebAssembly binary with its source
+              run: |
+                  bun run wasm
+                  git diff --exit-code -- src/wasm-encoder-binary.ts
 
             - name: typecheck
               run: bun run typecheck
