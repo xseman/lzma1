@@ -1,11 +1,11 @@
 /**
- * The LZMA encoder of levels 4-9 (normal mode with BT4) in AssemblyScript,
- * for input that is in memory from the start. `bun run wasm` compiles it
+ * The LZMA encoder in AssemblyScript, for input that is in memory from the
+ * start. `bun run wasm` compiles it
  * into `src/wasm-encoder-binary.ts`.
  *
- * A port of `src/bt4.ts`, `src/hash234.ts`, `src/lzma-encoder.ts`,
- * `src/lzma-encoder-normal.ts` and `src/range-encoder.ts`, with their
- * function names where one matches. They are ported from XZ for Java (0BSD),
+ * A port of `src/bt4.ts`, `src/hc4.ts`, `src/hash234.ts`, `src/lzma-encoder.ts`,
+ * `src/lzma-encoder-fast.ts`, `src/lzma-encoder-normal.ts` and
+ * `src/range-encoder.ts`, with their function names where one matches. They are ported from XZ for Java (0BSD),
  * by Lasse Collin and Igor Pavlov.
  *
  * Differences from those files:
@@ -50,11 +50,13 @@ let niceLen: i32, depthLimit: i32, cyclicSize: i32, hash4Mask: i32, lc: i32, lit
 let readPos: i32, lzPos: i32, cyclicPos: i32, readAhead: i32, back: i32, state: i32, rep0: i32, rep1: i32, rep2: i32, rep3: i32;
 let optCur: i32, optEnd: i32, matchCount: i32, distPriceCount: i32, alignPriceCount: i32, delta2Found: i32, delta3Found: i32;
 let low: u32, range: u32;
+let isFast: bool, isHc4: bool;
 
 // ---- range coder
 
-function carry(): void {
-	let p = out - 1;
+/** Adds a carry to the bytes written before `end`. */
+function carry(end: usize): void {
+	let p = end - 1;
 	while (load<u8>(p) == 0xFF) {
 		store<u8>(p, 0);
 		--p;
@@ -78,30 +80,56 @@ function encodeBit(idx: i32, b: i32): void {
 	}
 	else {
 		low += bound;
-		if (low < bound) carry();
+		if (low < bound) carry(out);
 		range -= bound;
 		store<u16>(p, prob - (prob >>> 5));
 	}
 	normalize();
 }
 
-function encodeBitTree(off: i32, bits: i32, sym: i32): void {
-	let i = 1;
+function encodeBitTree(off: u32, bits: i32, sym: u32): void {
+	let i: u32 = 1, r = range, l = low, o = out;
 	do {
-		const b = (sym >>> --bits) & 1;
-		encodeBit(off + i, b);
-		i = (i << 1) | b;
+		const mask: u32 = 0 - ((sym >>> --bits) & 1);
+		const p = PROBS + ((<usize> (off + i)) << 1);
+		i = (i << 1) - mask;
+		const prob: u32 = load<u16>(p), bound = (r >>> 11) * prob, add = bound & mask;
+		store<u16>(p, prob - (<u32> (<i32> (prob + (~mask & <u32> -2017)) >> 5)));
+		r = bound + ((r - bound - bound) & mask);
+		l += add;
+		if (l < add) carry(o);
+		const shift = <u32> clz(r) & 8;
+		store<u8>(o, l >>> 24);
+		o += <usize> (shift >>> 3);
+		l <<= shift;
+		r <<= shift;
 	} while (bits != 0);
+	range = r;
+	low = l;
+	out = o;
 }
 
-function encodeReverseBitTree(off: i32, bits: i32, sym: i32): void {
-	let i = 1;
+function encodeReverseBitTree(off: u32, bits: i32, sym: u32): void {
+	let i: u32 = 1, r = range, l = low, o = out;
 	do {
-		const b = sym & 1;
+		const mask: u32 = 0 - (sym & 1);
 		sym >>>= 1;
-		encodeBit(off + i, b);
-		i = (i << 1) | b;
+		const p = PROBS + ((<usize> (off + i)) << 1);
+		i = (i << 1) - mask;
+		const prob: u32 = load<u16>(p), bound = (r >>> 11) * prob, add = bound & mask;
+		store<u16>(p, prob - (<u32> (<i32> (prob + (~mask & <u32> -2017)) >> 5)));
+		r = bound + ((r - bound - bound) & mask);
+		l += add;
+		if (l < add) carry(o);
+		const shift = <u32> clz(r) & 8;
+		store<u8>(o, l >>> 24);
+		o += <usize> (shift >>> 3);
+		l <<= shift;
+		r <<= shift;
 	} while (--bits != 0);
+	range = r;
+	low = l;
+	out = o;
 }
 
 function encodeDirectBits(v: i32, c: i32): void {
@@ -109,7 +137,7 @@ function encodeDirectBits(v: i32, c: i32): void {
 		range >>>= 1;
 		if ((v >>> --c) & 1) {
 			low += range;
-			if (low < range) carry();
+			if (low < range) carry(out);
 		}
 		normalize();
 	} while (c != 0);
@@ -374,6 +402,32 @@ function walkTree(p: usize, limit: i32, niceLimit: i32, best: i32, count: i32, m
 	}
 }
 
+/**
+ * The chain search of `HC4.getMatches`; the chain is in `tree`. Stores the
+ * matches longer than `best` and returns the number of matches.
+ */
+function searchChain(p: usize, limit: i32, niceLimit: i32, best: i32, count: i32, match: i32, lzPosNow: i32, cyclicPosNow: i32): i32 {
+	const end = p + <usize> limit, cy = cyclicSize, chain = tree, b0 = load<u8>(p);
+	let depth = depthLimit, bBest = load<u8>(p + <usize> best);
+	while (true) {
+		const delta = lzPosNow - match;
+		if (depth-- == 0 || delta >= cy) return count;
+		match = load<i32>(chain + ((<usize> (cyclicPosNow - delta + (delta > cyclicPosNow ? cy : 0))) << 2));
+		const q = p - <usize> delta;
+		if (load<u8>(q + <usize> best) == bBest && load<u8>(q) == b0) {
+			const len = <i32> (extendMatch(p + 1, <usize> delta, end) - p);
+			if (len > best) {
+				best = len;
+				store<i32>(MATCH_LENS + ((<usize> count) << 2), len);
+				store<i32>(MATCH_DISTS + ((<usize> count) << 2), delta - 1);
+				++count;
+				if (len >= niceLimit) return count;
+				bBest = load<u8>(p + <usize> best);
+			}
+		}
+	}
+}
+
 function getMatches(): void {
 	++readAhead;
 	++readPos;
@@ -383,6 +437,7 @@ function getMatches(): void {
 	++lzPos;
 	if (++cyclicPos == cyclicSize) cyclicPos = 0;
 	const p = buf + <usize> readPos, limit = min(273, avail), niceLimit = min(niceLen, avail), match = updateHashes(p, lzPos, true);
+	if (isHc4) store<i32>(tree + ((<usize> cyclicPos) << 2), match);
 	let delta2 = delta2Found;
 	const delta3 = delta3Found;
 	let best = 0, count = 0;
@@ -403,12 +458,14 @@ function getMatches(): void {
 		best = <i32> (extendMatch(p + <usize> best, <usize> delta2, p + <usize> limit) - p);
 		store<i32>(MATCH_LENS + ((<usize> (count - 1)) << 2), best);
 		if (best >= niceLimit) {
-			insertPosition(p, niceLimit, match);
+			if (!isHc4) insertPosition(p, niceLimit, match);
 			matchCount = count;
 			return;
 		}
 	}
-	matchCount = walkTree(p, limit, niceLimit, max(best, 3), count, match, lzPos, cyclicPos, true);
+	matchCount = isHc4
+		? searchChain(p, limit, niceLimit, max(best, 3), count, match, lzPos, cyclicPos)
+		: walkTree(p, limit, niceLimit, max(best, 3), count, match, lzPos, cyclicPos, true);
 }
 
 function insertPosition(p: usize, niceLimit: i32, match: i32): void {
@@ -424,7 +481,9 @@ function skip(len: i32): void {
 		++lzPos;
 		if (++cyclicPos == cyclicSize) cyclicPos = 0;
 		const p = buf + <usize> readPos;
-		insertPosition(p, min(niceLen, avail), updateHashes(p, lzPos, false));
+		const match = updateHashes(p, lzPos, false);
+		if (isHc4) store<i32>(tree + ((<usize> cyclicPos) << 2), match);
+		else insertPosition(p, min(niceLen, avail), match);
 	}
 }
 
@@ -741,6 +800,87 @@ function getNextSymbol(): i32 {
 	return convertOpts();
 }
 
+// ---- fast mode
+
+/** True if `smallDist` is so much shorter that it's worth a byte of length. */
+function changePair(smallDist: i32, bigDist: i32): bool {
+	return smallDist < bigDist >>> 7;
+}
+
+/** `LzmaEncoderFast.getNextSymbol` */
+function getNextSymbolFast(): i32 {
+	if (readAhead == -1) getMatches();
+	back = -1;
+	const avail = min(inputSize - readPos, 273);
+	if (avail < 2) return 1;
+
+	const p = buf + <usize> readPos, w = load<u16>(p);
+	let bestRepLen = 0, bestRep = 0;
+	for (let r = 0; r < 4; ++r) {
+		const delta: usize = <usize> (getRep(r) + 1);
+		if (load<u16>(p - delta) != w) continue;
+		const len = <i32> (extendMatch(p + 2, delta, p + <usize> avail) - p);
+		if (len >= niceLen) {
+			back = r;
+			skip(len - 1);
+			return len;
+		}
+		if (len > bestRepLen) {
+			bestRep = r;
+			bestRepLen = len;
+		}
+	}
+
+	let mainLen = 0, mainDist = 0;
+	if (matchCount > 0) {
+		let last: usize = (<usize> (matchCount - 1)) << 2;
+		mainLen = load<i32>(MATCH_LENS + last);
+		mainDist = load<i32>(MATCH_DISTS + last);
+		if (mainLen >= niceLen) {
+			back = mainDist + 4;
+			skip(mainLen - 1);
+			return mainLen;
+		}
+		// Prefer a one byte shorter match if its distance is much smaller.
+		while (last > 0 && mainLen == load<i32>(MATCH_LENS + last - 4) + 1) {
+			if (!changePair(load<i32>(MATCH_DISTS + last - 4), mainDist)) break;
+			last -= 4;
+			mainLen = load<i32>(MATCH_LENS + last);
+			mainDist = load<i32>(MATCH_DISTS + last);
+		}
+		if (mainLen == 2 && mainDist >= 0x80) mainLen = 1;
+	}
+
+	if (bestRepLen >= 2 && (bestRepLen + 1 >= mainLen || (bestRepLen + 2 >= mainLen && mainDist >= 1 << 9) || (bestRepLen + 3 >= mainLen && mainDist >= 1 << 15))) {
+		back = bestRep;
+		skip(bestRepLen - 1);
+		return bestRepLen;
+	}
+	if (mainLen < 2 || avail <= 2) return 1;
+
+	// Encode a literal if the next position has a better match.
+	getMatches();
+	if (matchCount > 0) {
+		const last: usize = (<usize> (matchCount - 1)) << 2, newLen = load<i32>(MATCH_LENS + last), newDist = load<i32>(MATCH_DISTS + last);
+		if (
+			(newLen >= mainLen && newDist < mainDist)
+			|| (newLen == mainLen + 1 && !changePair(mainDist, newDist))
+			|| newLen > mainLen + 1
+			|| (newLen + 1 >= mainLen && mainLen >= 3 && changePair(newDist, mainDist))
+		) return 1;
+	}
+
+	const limit = max(mainLen - 1, 2), next = p + 1;
+	for (let r = 0; r < 4; ++r) {
+		const delta: usize = <usize> (getRep(r) + 1);
+		if (load<u16>(next) == load<u16>(next - delta) && extendMatch(next + 2, delta, next + <usize> limit) == next + <usize> limit) return 1;
+	}
+
+	back = mainDist + 4;
+	skip(mainLen - 2);
+	return mainLen;
+}
+
 // ---- symbols
 
 function encodeLength(coder: i32, len: i32, posState: i32, cnt: usize): void {
@@ -765,25 +905,46 @@ function encodeLength(coder: i32, len: i32, posState: i32, cnt: usize): void {
 }
 
 function encodeLiteral(at: i32): void {
-	const p = buf + <usize> at;
-	let s: i32 = load<u8>(p) | 0x100;
-	const lo = at == 0 ? LITERAL : getLiteralOffset(load<u8>(p - 1), at);
+	const p0 = buf + <usize> at;
+	let symbol: u32 = load<u8>(p0) | 0x100, r = range, l = low, o = out;
+	const lo: u32 = at == 0 ? LITERAL : getLiteralOffset(load<u8>(p0 - 1), at);
 	if (state < 7) {
 		do {
-			encodeBit(lo + (s >>> 8), (s >>> 7) & 1);
-			s <<= 1;
-		} while (s < 0x10000);
-	}
-	else {
-		let matchByte: i32 = load<u8>(p - <usize> (rep0 + 1)), off = 0x100;
+			const mask: u32 = 0 - ((symbol >>> 7) & 1), p = PROBS + ((<usize> (lo + (symbol >>> 8))) << 1);
+			symbol <<= 1;
+			const prob: u32 = load<u16>(p), bound = (r >>> 11) * prob, add = bound & mask;
+			store<u16>(p, prob - (<u32> (<i32> (prob + (~mask & <u32> -2017)) >> 5)));
+			r = bound + ((r - bound - bound) & mask);
+			l += add;
+			if (l < add) carry(o);
+			const shift = <u32> clz(r) & 8;
+			store<u8>(o, l >>> 24);
+			o += <usize> (shift >>> 3);
+			l <<= shift;
+			r <<= shift;
+		} while (symbol < 0x10000);
+	} else {
+		let matchByte: u32 = load<u8>(p0 - <usize> (rep0 + 1)), offset: u32 = 0x100;
 		do {
 			matchByte <<= 1;
-			const i = lo + off + (matchByte & off) + (s >>> 8);
-			encodeBit(i, (s >>> 7) & 1);
-			s <<= 1;
-			off &= ~(matchByte ^ s);
-		} while (s < 0x10000);
+			const mask: u32 = 0 - ((symbol >>> 7) & 1), p = PROBS + ((<usize> (lo + offset + (matchByte & offset) + (symbol >>> 8))) << 1);
+			symbol <<= 1;
+			offset &= ~(matchByte ^ symbol);
+			const prob: u32 = load<u16>(p), bound = (r >>> 11) * prob, add = bound & mask;
+			store<u16>(p, prob - (<u32> (<i32> (prob + (~mask & <u32> -2017)) >> 5)));
+			r = bound + ((r - bound - bound) & mask);
+			l += add;
+			if (l < add) carry(o);
+			const shift = <u32> clz(r) & 8;
+			store<u8>(o, l >>> 24);
+			o += <usize> (shift >>> 3);
+			l <<= shift;
+			r <<= shift;
+		} while (symbol < 0x10000);
 	}
+	range = r;
+	low = l;
+	out = o;
 	state = stateAfterLiteral(state);
 }
 
@@ -842,7 +1003,9 @@ function encodeRepMatch(r: i32, len: i32, posState: i32): void {
  *        input, with the same dictionary size and addresses (`BT4.reset`)
  * @returns the number of bytes written
  */
-export function encode(a2: usize, a3: usize, a4: usize, tr: usize, bf: usize, ot: usize, size: i32, dict: i32, mask4: i32, ni: i32, dl: i32, c: i32, lp: i32, pb: i32, fresh: i32): i32 {
+export function encode(a2: usize, a3: usize, a4: usize, tr: usize, bf: usize, ot: usize, size: i32, dict: i32, mask4: i32, ni: i32, dl: i32, c: i32, lp: i32, pb: i32, fast: i32, hc4: i32, fresh: i32): i32 {
+	isFast = fast != 0;
+	isHc4 = hc4 != 0;
 	if (load<i32>(BIT_PRICES) == 0) initTables();
 	hash2Table = a2;
 	hash3Table = a3;
@@ -885,7 +1048,7 @@ export function encode(a2: usize, a3: usize, a4: usize, tr: usize, bf: usize, ot
 		encodeLiteral(0);
 		--readAhead;
 		while (readPos - readAhead - 1 < size - 1) {
-			const len = getNextSymbol(), at = readPos - readAhead, posState = at & posMask, im = (state << 4) + posState;
+			const len = isFast ? getNextSymbolFast() : getNextSymbol(), at = readPos - readAhead, posState = at & posMask, im = (state << 4) + posState;
 			if (back == -1) {
 				encodeBit(im, 0);
 				encodeLiteral(at);

@@ -16,12 +16,10 @@ const INDEX = fileURLToPath(new URL("index.ts", import.meta.url));
 const OPTIONS = fileURLToPath(new URL("options.ts", import.meta.url));
 const WASM_ENCODER = fileURLToPath(new URL("wasm-encoder.ts", import.meta.url));
 
-// `compress()` compares these cells with XZ for Java through WebAssembly, so
-// this keeps the TypeScript encoder covered too.
-const cells = CORPUS.filter((cell) => cell.cfg.mode === "normal" && cell.cfg.matchFinder === "bt4");
-
+// The identity test compares `compress()` with XZ for Java through WebAssembly,
+// so this keeps the TypeScript encoder covered too.
 describe("compressWithWasm()", () => {
-	test.each(cells.map((cell) => [cell.id, cell] as const))("writes the same bytes as the TypeScript encoder: %s", (_, cell) => {
+	test.each(CORPUS.map((cell) => [cell.id, cell] as const))("writes the same bytes as the TypeScript encoder: %s", (_, cell) => {
 		const input = buildInput(cell.input);
 		const options = resolveOptions(cell.cfg);
 		const encoder = new AloneEncoder(options, input.length);
@@ -33,14 +31,8 @@ describe("compressWithWasm()", () => {
 		expect(compressWithWasm(input, options)).toEqual(expected);
 	});
 
-	test.each(
-		[
-			[{ mode: "fast" }],
-			[{ matchFinder: "hc4" }],
-			[{ endMarker: true }],
-		] as const,
-	)("leaves %p to the TypeScript encoder", (options) => {
-		expect(compressWithWasm(new Uint8Array(100), resolveOptions(options))).toBeUndefined();
+	test("leaves the end marker to the TypeScript encoder", () => {
+		expect(compressWithWasm(new Uint8Array(100), resolveOptions({ endMarker: true }))).toBeUndefined();
 	});
 
 	test.each([
