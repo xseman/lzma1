@@ -19,6 +19,7 @@
 	"scripts": {
 		"prebuild": "tsc --build --clean",
 		"build": "tsc --build",
+		"wasm": "bun wasm/build.ts",
 		"fmt": "dprint fmt",
 		"fmt:check": "dprint check",
 		"typecheck": "bun check && bun check -p tsconfig.tests.json",
@@ -30,6 +31,7 @@
 	"devDependencies": {
 		"@types/bun": "^1.5.0",
 		"@types/node": "^25.5.2",
+		"assemblyscript": "^0.28.21",
 		"dprint": "~0.54.0",
 		"typescript": "^7.1.2"
 	},

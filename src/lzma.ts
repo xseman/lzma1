@@ -21,6 +21,8 @@ import {
 	decodeUtf8,
 	encodeUtf8,
 } from "./utf8.js";
+import { decompressWithWasm } from "./wasm-decoder.js";
+import { compressWithWasm } from "./wasm-encoder.js";
 
 export type { CompressionMode } from "./options.js";
 
@@ -94,6 +96,11 @@ export async function compressDataAsync(data: Uint8Array, options: CompressionMo
  * `OutputLimitError` is thrown.
  */
 export function decompressData(data: Uint8Array, tolerateEarlyEndMarker = false, header?: LzmaHeader, maxOutputLength = Infinity): Uint8Array {
+	const decompressed = decompressWithWasm(data, tolerateEarlyEndMarker, header, maxOutputLength);
+	if (decompressed !== undefined) {
+		return decompressed;
+	}
+
 	const { decoder, output } = createOneShotDecoder(data.length, tolerateEarlyEndMarker, maxOutputLength);
 	if (header) {
 		decoder.start(header);
@@ -234,6 +241,11 @@ export class LZMA {
 
 /** Compresses `data` with options already checked by `resolveOptions`. */
 function compressResolved(data: Uint8Array, options: ResolvedOptions): Uint8Array {
+	const compressed = compressWithWasm(data, options);
+	if (compressed !== undefined) {
+		return compressed;
+	}
+
 	const encoder = new AloneEncoder(options, data.length, true);
 	encoder.write(data);
 	return encoder.finish();

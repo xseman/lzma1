@@ -50,9 +50,14 @@ the repository's file names, layout and porting rules. Translation policy: Java
 `int[]` becomes `Int32Array` and `byte[]` becomes `Uint8Array` (typed arrays are
 the faithful rendering of Java primitive arrays, since stores narrow the same
 way); `short[]` probabilities become `Uint16Array`; Java's `long low` in the
-range encoder becomes a JavaScript number, backed by the bound argument in the
-hazard checklist; and the API code's known-size plumbing (the input size and a
-reduced optimum-window size passed into the coders) is kept.
+range encoder becomes a JavaScript number; and the API code's known-size plumbing
+(the input size and a reduced optimum-window size passed into the coders) is
+kept.
+
+Bound for `low` in the translated range encoder: at the start and after a
+`shiftLow`, `low` and `range` are both below 2^32, and `low + range` never grows
+before the next one. So `low < 2^33`, a double holds it exactly, and the carry is
+0 or 1. "Range encoder in int32 with immediate carries" replaces this form.
 
 ### File-by-file ledger
 
@@ -66,16 +71,21 @@ translation:
 - **range-encoder.ts** (`RangeEncoder.java`, `RangeEncoderToBuffer.java`): the
   Java code's method set (`encodeBit`, `encodeBitTree(probs, symbol)` with the
   tree size taken from `probs.length`, `encodeReverseBitTree`,
-  `encodeDirectBits`, `shiftLow`, price statics as functions). `low` is a
-  bounded number (bound in the hazard checklist). The fixed output buffer plus
+  `encodeDirectBits`, `shiftLow`, price statics as functions). `low` was a
+  bounded number; "Range encoder in int32 with immediate carries" replaces it and
+  `shiftLow`. The fixed output buffer plus
   `ArrayCache` is a growable buffer with `writeBytes`/`take`/`finish`, and
-  `finish` returns the bytes instead of `bufPos`.
+  `finish` returns the bytes instead of `bufPos`. `reset` is not ported, because
+  each input gets a new `RangeEncoder`.
 - **range-decoder.ts** (`RangeDecoder.java`, `RangeDecoderFromStream.java`):
   `normalize`, `decodeBit`, `decodeBitTree`, `decodeReverseBitTree`,
   `decodeDirectBits`. `Integer.compareUnsigned(code, bound) < 0` is a plain `<`
-  on unsigned-in-number values. `(code - range) >>> 31` wraps through ToUint32
+  on unsigned-in-number values, which "Range decoder values as int32" replaces.
+  `(code - range) >>> 31` wraps through ToUint32
   to the same 32-bit pattern as Java's int subtraction, including the
-  `code = 2^32-1, range = 2^31-1` corner, where both take the same branch.
+  `code = 2^32-1, range = 2^31-1` corner, where both take the same branch. Since
+  "Runs of literals and whole matches decoded in place", the four decoding methods
+  are in `range-coder_test.ts`.
   Chunked input via `setInput` with a throwing `readByte` replaces the input
   stream, whose read past the end throws `EOFException`. `init` makes two header
   checks, including a `code == range` check the Java decoder does not make; the
@@ -85,8 +95,9 @@ translation:
 - **lzma-coder.ts** (`LZMACoder.java`, `State.java`): structured probability
   arrays (`isMatch[12][16]`, per-tree `Uint16Array`s, the ten `distSpecial`
   trees of 2 to 32 leaves) and the `State` class with the Java code's
-  transitions. Nested `LiteralCoder.LiteralSubcoder` and `LengthCoder` become
-  top-level abstract classes; subclasses receive the outer coder or the range
+  transitions, which only the encoder uses since "Coder state of the decoder as a
+  number". Nested `LiteralCoder` and `LiteralSubcoder`, since removed, and
+  `LengthCoder` become top-level abstract classes; subclasses receive the outer coder or the range
   coder as an explicit parameter. `probsSize` is an exported function with the
   flat-layout value (1846 plus the literal tables), because the API code uses it
   as the key of its probability-reuse pool, which the translated decoder leaves
@@ -101,8 +112,9 @@ translation:
   `getInstance` moved to `createEncoder`; `Matches` on `Int32Array`;
   `MatchLength.getLen` is the module function `getMatchLen` with the same
   byte-loop semantics, without the Java code's word-at-a-time `src9` variant;
-  the two `getByte`/`getMatchLen` overloads are `getByte`/`getByteAt` and a
-  merged `getMatchLen(forward, dist, lenLimit)`; a known input size caps the
+  `getByte(forward, backward)` is not ported, because the encoders read `buf`
+  directly, and neither are the two `getMatchLen` methods, because they call the
+  module functions; a known input size caps the
   buffer (bound in the hazard checklist); `reset()` is added for pooled reuse;
   `setFlushing`, `copyUncompressed`, `setPresetDict` and `verifyMatches` are
   dropped with the streaming/LZMA2 scope; asserts are dropped.
@@ -122,9 +134,11 @@ translation:
   `LiteralEncoder`/`LiteralSubencoder`/`LengthEncoder` with per-tree arrays, and
   unconditional price recomputation (`updateDistPrices` always walks the
   tables). `getDistSlot` uses `31 - Math.clz32(dist)` for
-  `Integer.numberOfLeadingZeros`. The end-marker distance stays `-1`, and
+  `Integer.numberOfLeadingZeros`. `LiteralSubencoder` is gone since "Range
+  encoder in int32 with immediate carries". The end-marker distance stays `-1`, and
   `(2 | (distSlot & 1)) << footerBits` wraps to the same int32 negative base as
-  Java, so `distReduced` matches bit for bit.
+  Java, so `distReduced` matches bit for bit. `getSubcoderIndex` is written out
+  where it is used.
   `encodeForLZMA1`/`encodeLZMA1EndMarker` are `encode`/`encodeEndMarker` for the
   API code's callers; `restart(rc)` is added for the pool; the LZMA2 entry
   points, `getPendingSize`, the `uncompressedSize` accounting and
@@ -146,7 +160,8 @@ translation:
   asserts are dropped.
 - **lzma-decoder.ts** (`LZMADecoder.java`): the Java code's symbol-structured
   decode (`decodeMatch`, `decodeRepMatch`, `LiteralDecoder`/`LiteralSubdecoder`,
-  `LengthDecoder`). Differences in the interface to the API code, covered by the
+  `LengthDecoder`), which "Runs of literals and whole matches decoded in place"
+  merges into two methods. Differences in the interface to the API code, covered by the
   malformed-stream records except where noted:
   - The loop is bounded by produced bytes and the input position
     (`decode(outLimit, inLimit)`) instead of the LZ window limit.
@@ -175,8 +190,8 @@ translation:
   except in the gap the Java code's 16-byte rounding of the dictionary adds (see
   "Raw LZMA1");
   `pendingLen` is unnecessary since the output limit, the declared size or the
-  end of an LZMA2 chunk, is enforced in `lzma-decoder.ts` before each match. The `copyWithin` fast path for non-overlapping
-  long copies preserves output by the same forward-copy semantics.
+  end of an LZMA2 chunk, is enforced in `lzma-decoder.ts` before each match. The fast paths for
+  long copies preserve output; see "Longer copies in the dictionary".
   `copyUncompressed` and `reset`, which only LZMA2 calls, are functions in
   `lzma2-decoder.ts` (that entry); `buf`, `pos`, `start`, `wrapped` and
   `onBufferEnd` are not private so that they can reach them.
@@ -190,7 +205,8 @@ translation:
     `RangeDecoder` they would ship in bundles that decode only `.lzma` data. As
     subclasses they changed V8's inlining of the shared `LzmaDecoder`: the bit
     decoding stopped being inlined into the literal decoder, which made LZMA2
-    about 10% slower on Node.
+    about 10% slower on Node. This was measured before the bits were decoded in
+    place.
   - `copyUncompressed` continues past the end of the buffer like `repeat`,
     where the Java code copies up to the end and leaves the rest to its
     caller's next call; the bytes reach the sink in the same order.
@@ -499,10 +515,10 @@ are the same as without pauses:
   boundary, with a second condition.
 - _The extra normalization reads nothing new._ `decode` ends with
   `rc.normalize()`, which reads a byte when `range` is below `TOP_VALUE` (2^24).
-  Without the pause, the next symbol's first `decodeBit` would have made the
-  same call first, in the same state, so the same byte is read at the same
+  Without the pause, the next symbol's first bit, decoded in `decodeLiterals`,
+  would have started with the same normalization, in the same state, so the same byte is read at the same
   point, and a truncated stream throws the same error there. After it, `range`
-  is at least `TOP_VALUE`, so the next `decodeBit`'s `normalize()` does nothing.
+  is at least `TOP_VALUE`, so the next bit's normalization does nothing.
   That holds because probabilities stay between 31 and 2017 under the update
   rules: after a bit, `range` is at least 31 times `range >>> 11`, so at least
   `31 << 13` for a normalized `range`, and after a direct bit at least 2^23, so
@@ -671,7 +687,7 @@ the limit, as `createOneShotDecoder` does.
 `outputLimitChecks` in `fixtures/identity.ts` tests this on every committed
 `.lzma` fixture, half of them with an unknown size, every `.lzma2` fixture and
 every malformed `.lzma`, raw LZMA1 and raw LZMA2 case, decoding the `.lzma` data
-both with and without `tolerateEarlyEndMarker`: 1,915 cases. At a limit of the
+both with and without `tolerateEarlyEndMarker`: 1,919 cases. At a limit of the
 output's length, the output is unchanged, and one byte less throws an
 `OutputLimitError`. For a fixture with a known size, one byte less with the
 option is the tolerated `maxOutputLength + 1` case above. A case that fails
@@ -681,17 +697,18 @@ without a limit fails the same way under a limit nothing reaches.
 
 - **Signed versus unsigned shifts:** every Java `>>>` kept as `>>>`; `>>` only
   where Java has it (`prevByte >> (8 - lc)`, `distSlot >> 1`), on non-negative
-  operands.
-- **Int overflow and truncation:** `range`, `code` and `bound` stay in [0, 2^32)
-  with `>>> 0` after every left shift; products `(range >>> 11) * prob < 2^32`
-  are exact in doubles; `low` is bounded below; price sums stay below 2^30
+  operands, and in the masked probability updates, where the operand can be
+  negative and `>>` rounds down; see "Bits of literals and distances without a
+  branch" and "Range encoder in int32 with immediate carries".
+- **Int overflow and truncation:** `range`, `code`, `low` and `bound` are int32
+  values that stand for unsigned ones: `| 0` or a shift follows every sum, `>>> 0`
+  goes on both sides of every ordered comparison, and `Math.imul` is exact because
+  `(range >>> 11) * prob < 2^32`; price sums stay below 2^30
   (`INFINITY_PRICE`) and fit int32.
-- **`long` handling:** `RangeEncoder.low` and `cacheSize` (a byte count, far
-  below 2^53) are the only Java longs; both are plain numbers. Bound for `low`:
-  before `shiftLow`, `low < 2^24 * 256 + bound < 2^33` (24 low bits shifted up
-  by 8, plus one addition of `bound < 2^32`), so the carry is exactly
-  `floor(low / 2^32)` in {0, 1}, doubles represent every value exactly, and the
-  24-bit wrap is done as `(low & 0xFFFFFF) * 256`.
+- **`long` handling:** `RangeEncoder.low` and `cacheSize` are the only Java
+  longs. `low` is an int32 whose carry goes to the written bytes at once, and
+  `cacheSize` is computed from them when it is needed; see "Range encoder in
+  int32 with immediate carries".
 - **Byte sign extension:** all byte reads come from `Uint8Array` (0..255), so
   Java's `& 0xFF` masks are implicit; byte equality comparisons are unaffected
   by Java's signed bytes; BT4 and HC4's ordered comparison uses the unsigned
@@ -699,8 +716,7 @@ without a limit fails the same way under a limit nothing reaches.
 - **Integer division:** Java `/` on ints appears in constants and table setup,
   where the operands divide exactly, and in the memory estimates and LZMA2's
   properties byte, where `Math.floor` or `| 0` of a non-negative quotient below
-  2^31 is Java's truncating division. `Math.floor(low / 2^32)` implements
-  `low >>> 32` for the 33-bit `low`.
+  2^31 is Java's truncating division.
 - **Typed-array narrowing:** probability stores rely on `Uint16Array` masking
   exactly like Java's `(short)` casts (the values stay in 0..2047 anyway);
   `reps`, `Matches` and price tables on `Int32Array` wrap like Java ints, and
@@ -711,7 +727,9 @@ without a limit fails the same way under a limit nothing reaches.
 - **int32 `<<` wrap sites,** verified one by one:
   `(2 | (distSlot & 1)) << footerBits` (a negative base for slot 63, intended),
   `symbol << 1` chains (bounded below 2^17), `matchByte << 1` (bounded below
-  2^17 within a literal), `result << 1` in direct bits (bounded below 2^27),
+  2^17 within a literal), `result << 1` and `direct << 1` in direct bits (bounded below 2^27),
+  `(1 + zero) << i` in reverse trees (below 2^5), `bound << 1` (wraps; only its
+  value modulo 2^32 is used),
   LZMA2's `(control & 0x1F) << 16` (below 2^21) and `bytes[pos] << 8` (below
   2^16), and the memory estimates' `(2 * 0x300) << (lc + lp)` (below 2^23).
 - **Output positions:** `outPos` counts output bytes or, for LZMA2, the bytes
@@ -741,7 +759,8 @@ without a limit fails the same way under a limit nothing reaches.
     `isRep*`, `isRep0Long`, `distSlots`, the ten `distSpecial` trees,
     `distAlign`, literal subcoders of `0x300`, length coders'
     `choice`/`low`/`mid`/`high`), price tables (`fullDistPrices[4][128]`,
-    `distSlotPrices[4][getDistSlot(dictSize - 1) + 1]`, `alignPrices[16]`,
+    `distSlotPrices[4][64]`, where the Java code has only the slots of `dictSize`,
+    both flat; `alignPrices[16]`,
     length prices per position state), `reps[4]`, `Matches(niceLen - 1)`, the
     hash tables (`1 << 10`, `1 << 16`, `getHash4Size(dictSize)`), the HC4 chain
     (`cyclicSize`) and the BT4 tree (`cyclicSize * 2`), all with the same
@@ -767,11 +786,12 @@ without a limit fails the same way under a limit nothing reaches.
     (`readPos >= buf.length - keepSizeAfter` is never reached), exactly as in
     the Java code, whose larger buffer does not move either; positions are
     absolute in both. Writes are clamped by `fillWindow` to the buffer. Every
-    read (`getByte`, `getByteAt`, `getMatchLen`, the match finders'
+    read (`getByte`, `getMatchLen`, the match finders'
     `buf[readPos ± ...]`) addresses written data at a distance the Java code
     also reads, and reads ahead at most `lenLimit <= avail` bytes, so it stays
-    below `writePos <= buf.length`. The ported `getMatchLen` is the byte loop,
-    so the over-read that `ac1aeb1` fixed has no counterpart here.
+    below `writePos <= buf.length`. `getMatchLen` is the byte loop, and
+    `getLongMatchLen` reads a word only if all of it is below the limit, so the
+    over-read that `ac1aeb1` fixed has no counterpart here.
   - _The decoder dictionary_ (`lz-decoder.ts`; growing buffer, no Java
     counterpart). `repeat` throws unless `dist < history` (the written bytes, or
     the full buffer once wrapped), before any index is formed, so `back` lies in
@@ -785,12 +805,15 @@ without a limit fails the same way under a limit nothing reaches.
     `resetDictionary` comes with `needProps`, so before the next LZMA symbol a
     chunk with properties has to come, and `decodeProps` creates a new
     `LzmaDecoder` whose reps start at 0; uncompressed chunks in between never
-    call `getByte`. `putByte`, `repeat` and `copyUncompressed` grow or flush the
-    buffer when `pos` reaches its end, before the next write.
-  - _Range coder streams_ (no Java counterpart): the encoder's `writeByte` calls
-    `ensureCapacity` before each write; the decoder's `readByte` throws an
+    call `getByte`. `repeat`, `copyUncompressed` and
+    `decodeLiterals`, which reads and writes the buffer itself, grow or flush it
+    when `pos` reaches its end, before the next write.
+  - _Range coder streams_ (no Java counterpart): the encoder calls
+    `ensureCapacity` before it writes, for as many bytes as the call can write; the decoder's `readByte` throws an
     explicit truncation error when the input is exhausted instead of indexing
-    past it.
+    past it. `decodeLiterals` and `decodeMatch` read a missing byte as 0, and
+    that error follows before the result is used (see "Runs of literals and whole matches decoded
+    in place").
   - _LZMA2 buffers_ (`lzma2-decoder.ts`). The chunk header goes into a 6-byte
     array at `headerPos`, below the header's size of at most 6 by the copy
     limits. An LZMA chunk's data goes into `inBuf` at `inPos`, with each copy
@@ -798,9 +821,9 @@ without a limit fails the same way under a limit nothing reaches.
     below `inBuf.length`; the range decoder reads at most 49 bytes past the
     data (lzma2-decoder.ts entry), inside the 64 spare bytes.
     `copyUncompressed` copies at most `buf.length - pos` bytes per step and
-    calls `onBufferEnd` when `pos` reaches the end, as `putByte` does.
+    calls `onBufferEnd` when `pos` reaches the end, as `repeat` does.
   - _Bit-tree and table indices from decoded data:_ tree walks stay inside their
-    tree by construction (`decodeBitTree` builds an index below `probs.length`),
+    tree by construction (each level doubles the index, up to the tree's size),
     a decoded `distSlot` is below 64 and selects `distSpecial[distSlot - 4]`
     only for slots 4 to 13, `state` stays in 0..11 through `State`'s
     transitions, and `posState` and the literal subcoder index are masked. These
@@ -1252,7 +1275,8 @@ same arguments in the same order.
 Change, in `lzma-encoder.ts` and `lzma-encoder-normal.ts`:
 
 1. The distance part of `getMatchAndLenPrice` moves into
-   `getDistPrice(distState, dist)`, which `getMatchAndLenPrice` now calls.
+   `getDistPrice(distState, dist)`. With its last caller gone (item 3),
+   `getMatchAndLenPrice` was later deleted.
 2. `calcNormalMatchPrices` hoists its reads as the previous entry does, plus
    `this.matches` and its `len` and `dist` arrays, and reads `matches.count`
    once, after the block that shortens the matches.
@@ -1328,3 +1352,530 @@ apply ToInt32 first, so they receive the same int32 and give the same result.
 Indexes are bytes, in range for both. The library never writes either table. A
 caller that changes the exported array at run time no longer affects hashing;
 `crc32.ts` says so.
+
+### Range decoder values as int32
+
+Change, in `range-decoder.ts`: `range` and `code` hold int32 values instead of
+unsigned 32-bit values in regular numbers. `>>> 0` after a shift or a
+subtraction becomes `| 0` or goes away, `bound` is a `Math.imul`, bounds are
+compared as `code >>> 0 < bound >>> 0`, and `range < TOP_VALUE` becomes
+`range >>> 24 === 0`. Engines keep an int32 in a register, where an unsigned
+value above 2^31 can become a heap number.
+
+Argument. The invariant: each new field is ToInt32 of the old one, so `>>> 0` of
+the new field is the old value.
+
+- _Arithmetic._ `<<`, `|`, `-`, `&` and `>>>` followed by a conversion to 32 bits
+  depend only on their operands modulo 2^32, so they keep the invariant. The old
+  `range -= bound` and `code -= bound` needed no conversion, because the results
+  are in [0, 2^32); `| 0` gives their int32. That holds for corrupt input too,
+  whose direct bits can leave `code >= range`: `bound` is below `range`, because
+  no probability exceeds 2017, and `code` loses `bound` only when it is not below
+  it.
+- _The bound._ `(range >>> 11) * prob` is below 2^21 \* 2^11 = 2^32, so
+  `Math.imul`, the product modulo 2^32 as int32, loses nothing.
+- _Comparisons._ Both sides of `<` are converted with `>>> 0`, which gives the
+  old operands. `range >>> 24 === 0` holds exactly for an unsigned `range` below
+  2^24. `isFinished`, `isChunkFinished` and the `code === range` check in `init`
+  compare for equality, and ToInt32 is one-to-one on [0, 2^32) and keeps 0.
+- _No other readers._ Only `range-decoder.ts`, `lzma-decoder.ts` and
+  `isChunkFinished` read the fields.
+
+### Runs of literals and whole matches decoded in place
+
+Change, in `lzma-decoder.ts`: `decodeLiterals` decodes literals up to the next
+match, including the bit that announces it, and `decodeMatch` decodes the rest of
+a match. Both copy `range`, `code` and `pos` to local variables, decode every bit
+in place and write the fields back at the end; `decodeLiterals` does the same
+with the dictionary position. They replace `LiteralDecoder`, `LiteralSubdecoder`,
+`LengthDecoder`, `decodeRepMatch` and the old `decodeMatch`. The state machine is
+written out as well (next entry). The check for the end of the input moves from
+each byte to the end of `decodeLiterals` and, for `decodeMatch`, to `decode`. The tree methods, `decodeBit` and
+`decodeDirectBits` of `RangeDecoder` and `LzDecoder.putByte` have no callers left
+and are removed. `range-coder_test.ts` keeps the `RangeDecoder` methods, to test
+the range encoder.
+
+Argument:
+
+- _The bit step._ While input is left, each copy is `decodeBit` with its
+  `normalize` and `readByte`: the same comparison, the same updates of `range`, `code` and the probability,
+  and a byte read exactly when `range` is below 2^24. The probability is loaded
+  before the byte is read, which can't matter, because reading a byte writes no
+  probability. The loop for the direct bits is `decodeDirectBits`.
+- _The same symbols._ `decode`'s loop checked `outPos < stopAt` and
+  `rc.pos <= inLimit` before each symbol. `decodeLiterals` checks both before
+  each symbol too: within one buffer, `outPos - lzPos` is the constant `outBase`,
+  so `lzPos < stopAt - outBase` is the first check, exact because both numbers
+  are integers of at most 2^53 or infinite. The third bound, `buf.length`, only
+  ends the call; `decode` checks its conditions and calls it again. `lzPos` is
+  below `buf.length` at every call, because `repeat`,
+  `copyUncompressed` and `decodeLiterals` all call `onBufferEnd` when they reach
+  the end, and the buffer is never empty: `AloneDecoder.start` and the option
+  checks keep the dictionary size at 1 or more. So every call decodes at least
+  the bit of one symbol. After that bit, a match is decoded without another
+  check, as before.
+- _Positions._ The position masks keep at most 4 bits, and
+  `lzPos + (outBase & 15)` equals `outPos` modulo 16.
+- _Literals._ `prevByte` is the byte `getByte(0)` would return: it is read with
+  `getByte(0)` at the start, and is the last literal after that. The subcoder
+  offset is `getSubcoderIndex`'s expression. `reps[0]` doesn't change within a
+  run of literals, and the index of the match byte is `getByte(reps[0])`'s: its
+  offset is negative exactly when `rep0 >= lzPos`.
+- _Matched literals._ The old loop kept `offset` at 0x100 while each bit equalled
+  the bit of the match byte, and at 0 from the first difference on, which makes
+  the index `literalOffset + symbol`, that of an unmatched literal. The new loop
+  ends at the first difference, and the unmatched loop decodes the bits that are
+  left. With no difference, no bits are left.
+- _The kind of match._ `IS_REP`, `IS_REP0`, `IS_REP1` and `IS_REP2` are tables of
+  `STATES` entries, one after another. The old code read their bits in this
+  order, all with the state before the match, and stopped at the first 0. The new
+  loop does the same and counts the 1 bits: 0 is a match, 1 is rep 0, and 2, 3
+  and 4 are `reps[1]`, `reps[2]` and `reps[3]`. For these three, the old
+  assignments moved every rep in front of the selected one back by one place and
+  put the selected one first, which is what the loop over `reps` does. The state
+  is read once, before these bits, and changes after them.
+- _Lengths._ `LEN_CHOICE` and `LEN_CHOICE2` are adjacent, so `lenTree` counts
+  their 1 bits: 0 selects the low tree, 1 mid and 2 high. `LOW_SYMBOLS` equals
+  `MID_SYMBOLS`, so `MATCH_LEN_MIN + lenTree * LOW_SYMBOLS` is the old base of
+  all three.
+- _Distances._ The slot, the special and align trees and the direct bits are
+  decoded in the old order at the same indexes. `dist` holds what `reps[0]` held
+  while it was built, as an int32, because `|` and `<<` give an int32. The loop
+  over a reverse tree of `limit` bits ran while `symbol < 1 << limit`, which is
+  `limit` times.
+- _When the sink is called._ `decodeLiterals` calls `onBufferEnd` right after the
+  literal that fills the buffer, before it decodes another bit, as `putByte` did.
+  So the sink gets the same chunks, at the same points relative to every error.
+- _Truncated input._ The old code threw at the first byte it needed past the end
+  of the input. The new code reads that byte as 0, because `x | undefined` is `x`,
+  and `pos` passes `input.length`. It never decreases, so the check after the
+  symbols throws the same error exactly when the old code would have thrown. Until
+  then, the code only decodes a different input, one with zeros after its end, so
+  the bounds argued for corrupt input hold. It also ends: a match has a bounded
+  number of bits, and `decodeLiterals` starts no symbol once `pos` is past
+  `input.length`. If no byte is missing, `pos <= input.length` always holds, so
+  the added loop limit changes nothing. The error comes before `onBufferEnd`, the
+  end marker check and `repeat`, so nothing decoded from missing bytes reaches the
+  sink or causes another error first.
+- _Errors._ The checks after a match are unchanged. What differs is the state left
+  behind by a throw. In `decodeLiterals`, the fields of the range decoder and the
+  dictionary keep the values from the start of the method. A truncated symbol has
+  updated more probabilities, and also free bytes of the dictionary buffer, or
+  the reps, the coder state and the range decoder's fields. If the sink throws,
+  `outPos` already counts the literal. Nothing reads that state. An error
+  leaves `AloneDecoder.decode` or `Lzma2Decoder.decode` without another flush, the
+  one-shot functions drop the decoder, and a `TransformStream` whose transformer
+  has thrown calls it no more.
+
+### Coder state of the decoder as a number
+
+Change, in `lzma-coder.ts`, `lzma-decoder.ts` and `lzma-encoder.ts`: the `State`
+object moves from `LzmaCoder` to `LzmaEncoder`, and `LzmaDecoder` keeps the coder
+state in a number, `state`. `lzma-coder.ts` exports its constants. `decodeLiterals`
+works on a local copy, and both methods write out the transitions of
+`lzma-coder.ts`. Calling `isLiteralState` and the `stateAfter*` functions there
+made decoding up to 6% slower on Node and first calls 3 to 8% slower; tables made
+from the functions did not recover all of it.
+
+Argument. The invariant: whenever no method of `LzmaDecoder` is running,
+`state` is what `state.get()` returned before.
+
+- _Start._ `State` starts at `LIT_LIT`, 0, and `State.reset()` sets it to 0.
+  `state` starts at 0 and the `reset` override sets it to 0, for the
+  constructor and for LZMA2's state resets, which both call `reset`.
+- _Literals._ The `if` chain is `stateAfterLiteral`: 0 up to 3, `state - 3` up to
+  9, `state - 6` above. It runs once after each literal, as `updateLiteral()`
+  did, and `state >= LIT_STATES` is `!isLiteral()`. The local copy is written
+  back before `decodeLiterals` returns, also when a match follows.
+- _Matches._ The three expressions are `stateAfterMatch`, `stateAfterLongRep` and
+  `stateAfterShortRep`, applied to the state before the match, once per match, as
+  `updateMatch()`, `updateLongRep()` and `updateShortRep()` were.
+- _The encoder._ `LzmaEncoder` creates the same object and resets it in its
+  `reset`, right after `LzmaCoder.reset`, where the reset used to be. Nothing in
+  between reads it.
+- _No other readers._ `state` is private in the decoder. A throw leaves it at the
+  value from the start of the method or after the match, and nothing reads it
+  then (previous entry, "Errors").
+
+### Bits of literals and distances without a branch
+
+Change, in `lzma-decoder.ts`: in the loops for unmatched literals, distance slots
+and the reverse distance trees, the two outcomes of a bit are computed with a
+mask. These bits are often close to random, and a mispredicted branch costs more
+than the extra arithmetic. `decodeLiterals` uses `bit`, the decoded bit, and
+`mask = -bit`; `decodeMatch` uses `zero`, which is -1 for a 0 bit and 0 for a 1
+bit. Each form was the faster one in its method.
+
+Argument. `code >>> 0 >= bound >>> 0` is the condition of the old branch for a 1
+bit, and `+` makes it 1 or 0. For a 0 bit, `-bit` is -0, which `&` converts to 0.
+Modulo 2^32:
+
+- _`mask`, a 1 bit_ (`mask` is -1): `range` becomes
+  `bound + (range - 2 * bound)`, so `range - bound`; `code` becomes
+  `code - bound`; `symbol` becomes `2 * symbol + 1`. All intermediate values are
+  integers far below 2^53, so nothing is rounded before `| 0`.
+- _`mask`, a 0 bit_ (`mask` is 0): `range` becomes `bound + 0`, `code` loses 0 and
+  `symbol` becomes `2 * symbol`.
+- _`zero`, a 1 bit_ (`zero` is 0): `range` becomes `range - bound` and stays that,
+  `code` becomes `code - bound`, and `symbol` becomes `2 * symbol + 1`.
+- _`zero`, a 0 bit_ (`zero` is -1): `range` becomes
+  `(range - bound) + (bound - (range - bound))`, where the inner `range` is
+  already reduced, so `bound`. `code` loses `bound & 0` and is unchanged.
+  `symbol` becomes `2 * symbol`.
+- _The probability._ `PROB_ZERO_STEP + PROB_ONE_STEP` is `BIT_MODEL_TOTAL`, 2048.
+  So for a 1 bit both forms are `prob + ((31 - prob) >> 5)`, and for a 0 bit
+  `prob + ((2048 - prob) >> 5)`. The first is `prob - (prob >>> 5)`:
+  `(31 - prob) >> 5` is the floor of `(31 - prob) / 32`, which is minus the
+  ceiling of `(prob - 31) / 32`, and that is the floor of `prob / 32`. In the
+  second, `2048 - prob` is positive, so `>>` equals `>>>`.
+- _Reverse trees._ `(1 + zero) << i` is `bit << i`.
+
+### Longer copies in the dictionary
+
+Change, in `lz-decoder.ts`: `repeat` keeps the write position in a local variable.
+Copies of 32 bytes or more use `fill` for distance 0 and `copyWithin` for every
+other distance, where overlapping copies used to go byte by byte. The copies that
+double in size are those of `LZDecoder.repeat` in XZ for Java, which has them since
+commit `09e93bd`.
+
+Argument. A step copies `count` bytes from `back` to `pos`, and both ranges lie
+inside the buffer, as before. The byte loop is the definition: byte `pos + j`
+becomes byte `back + j`, read after the bytes before it have been written.
+
+- _Distance 0._ With `count` of 32 or more, `back` is `pos - 1`: if it had
+  wrapped, it would be the last index and `count` at most 1. The byte loop
+  repeats that byte, as `fill` does.
+- _Source before the destination_ (`back < pos`): `pos - back` is `dist + 1`. The
+  first `copyWithin` copies at most `dist + 1` bytes, so its ranges don't
+  overlap. After it, the bytes from `back` to the new `pos` repeat with period
+  `dist + 1`, and there are `2 * (dist + 1)` of them. Each further copy starts at
+  `back` again, a multiple of the period before `pos`, so it writes the bytes the
+  byte loop writes, and its size is at most the bytes available, which double
+  with it.
+- _Source at or after the destination_ (`back >= pos`, wrapped): `buf.length - back`
+  is `dist + 1 - pos`, so `count` is at most `dist + 1` and one `copyWithin`
+  copies everything. A forward byte copy to a lower or equal address never reads
+  a byte it has written, so it equals `copyWithin`.
+- _The buffer's end._ `this.pos` is set before `onBufferEnd` is called, at the
+  same point, so the buffer grows or is passed on as before.
+
+### One empty input array
+
+Change, in `range-decoder.ts` and `alone-decoder.ts`: `RangeDecoder.input` and
+`AloneDecoder.pending` start as the shared `EMPTY_INPUT`, and `pending` is set to
+it at the end of the stream, where each used to be a new `Uint8Array(0)`. The
+allocations were about a tenth of the time of decompressing 83 bytes on Node.
+
+Argument. An empty array has no element to write, and both fields are only read
+or replaced, never compared by identity. `concat` returns its other argument when
+`pending` is empty, `decode` takes a `slice` of a short input, and neither field
+leaves its class, so no caller can detach the shared array's buffer.
+
+### Range encoder in int32 with immediate carries
+
+Change, in `range-encoder.ts` and `lzma-encoder.ts`:
+
+1. `low` and `range` hold their unsigned 32-bit values as int32. `bound` is
+   `Math.imul(range >>> 11, prob)`.
+2. `shiftLow`, `cache` and `cacheSize` are gone. A renormalization writes
+   `low >>> 24` to `buf` at once. When adding to `low` overflows 32 bits,
+   `carry()` adds 1 to the number formed by the written bytes.
+3. `encodeBitTree`, `encodeReverseBitTree`, `encodeDirectBits` and a new method,
+   `encodeLiteralMatched`, code their bits in place, with the fields in locals.
+   They select with `mask` (-1 for a 1 bit, else 0) instead of branching, and
+   renormalize by `shift = Math.clz32(range) & 8`. `encodeLiteralMatched`, and
+   `encodeBitTree` with 8 bits for unmatched literals, replace the loops of
+   `LiteralSubencoder`, which is gone.
+4. `buf` starts with the 0 byte that the Java code's initial `cache` becomes.
+   `take()` keeps back the last `getPendingSize()` bytes and `writeBytes()` inserts
+   before them. `reset()`, which had no callers, is gone.
+
+Argument:
+
+- _Same arithmetic._ `range >>> 11 < 2^21` and `prob < 2^11`, so the product is
+  below 2^32 and `Math.imul` returns it exactly, as an int32. Additions and
+  subtractions with `| 0` are exact modulo 2^32. `range` stays in [0, 2^32) in
+  the old code, so its int32 form determines it, and `>>> 0` restores it for
+  comparisons.
+- _Carry test._ With `0 <= low, add < 2^32`, the 32-bit sum is less than `add`,
+  as unsigned numbers, exactly when `low + add >= 2^32`.
+- _Same number, same bytes._ Both forms compute one integer: the written bytes
+  followed by `low`. The old code delays adding the carry until the next
+  `shiftLow`, and holds back `cache` and `cacheSize - 1` bytes 0xFF for it. The
+  new code adds it at once. Appending `low >>> 24` and shifting is the same step
+  in both, so after the final flush the integers are equal.
+- _Invariant._ Between calls, until `finish()`, the last `getPendingSize()`
+  bytes of `buf` are the `cacheSize` bytes the old code still held back, with
+  any carry already added. The bytes before them are the ones it had written.
+  `take()` and `writeBytes()` move the pending bytes, `size`, `carrySize` and
+  `carryEnd` by the same distance, so `size === carrySize` keeps its value.
+  While it is true, `carryEnd` still marks the first pending byte. Otherwise
+  `carryEnd` isn't read. A `carrySize` before the first pending byte stays
+  before it, and the scan still stops at that byte, because it isn't 0xFF.
+- _Same length._ With `n` renormalizations, the old code calls `shiftLow`
+  `n + 5` times. A call either settles all `cacheSize` bytes it holds back and
+  then holds one new byte, or settles none and holds one more. Either way, the
+  settled bytes plus `cacheSize` grow by one. They start at 0 + 1, for the
+  leading 0 byte in `cache`, so they end at `n + 6`. The first 4 calls of the
+  flush shift all of `low` out, so the last one finds `low = 0` and settles,
+  which leaves `cacheSize = 1` and `n + 5` bytes written. The new code writes the
+  0 byte, `n` bytes, and 4 in `finish()`.
+- _A carry stops inside the pending bytes._ The top of the interval,
+  `low + range`, never grows. When a byte is written, `low < 2^32` and
+  `range < 2^32`, so the top is below 2 units of the last written byte's place.
+  So at most one carry can enter any written byte from below it. If the first
+  pending byte isn't 0xFF, as the leading 0 byte, a carry stops there at the
+  latest. If it is 0xFF, `getPendingSize()` stopped there because of the latest
+  carry. Either `size === carrySize`, and that carry entered the last byte, so
+  no other can come before the next write. Or the first pending byte is the first
+  one written after that carry, which entered the byte before it, so no other can
+  get past the first pending byte. So `take()` can leave only 0xFF bytes in the
+  buffer, but `carry()` never leaves it.
+- _Same chunks from `take()`._ `cacheSize` counts the bytes since the last one
+  the old code settled. Without a carry since the last write, that is the last
+  byte other than 0xFF and those after it, except that the first byte written
+  after a carry becomes `cache` whatever its value. `getPendingSize()` therefore
+  stops at `carrySize`. When a carry came after the last write, the old code
+  still holds all the bytes it will change, which start at `carryEnd`.
+- _Masks._ For `mask = -1`, `bound + (range - 2 * bound)` is `range - bound` and
+  `add` is `bound`. For 0 they are `bound` and 0. The probability update
+  subtracts `(prob + (~mask & -2017)) >> 5`. For a 1 bit that is `prob >>> 5`.
+  For a 0 bit it is `floor((prob - 2017) / 32)`, and
+  `-floor((prob - 2017) / 32) = ceil((2017 - prob) / 32) = floor((2048 - prob) / 32)`,
+  the old increment.
+- _Shift._ Probabilities stay in 31..2017, so from `range >= 2^24` a coded bit
+  leaves at least `2^13 * 31 > 2^16`, and a direct bit at least 2^23. So
+  `clz32(range)` is at most 15, and `& 8` gives 8 exactly when `range < 2^24`.
+  `buf[size]` is written also when `size` doesn't advance; that byte is past the
+  output and is overwritten or cut off.
+- _Bounds._ Each multi-bit method first makes room for 32 bytes. None codes more
+  than 26 bits, and each bit writes at most one byte past `size`. `encodeBit`,
+  `writeBytes` and `finish` make room for what they write. The larger
+  first allocation in `alone-encoder.ts` only avoids growing for tiny inputs.
+- _Bit trees._ `encodeBitTree` keeps the tree index and the bits left to code in
+  one number. With `n` bits, `n <= 8` at every call, and a symbol `s < 2^n`, it
+  starts as `(2^n | s) << (8 - n)` and is shifted left once per bit. After `k`
+  bits, `symbol >>> 8` is `(2^n | s) >>> (n - k)`, the old index, and bit 7 is
+  the old `(s >>> (n - 1 - k)) & 1`. It first reaches `0x100 << n` after `n` bits.
+- _Literals._ The bits, their order and their indexes are those of the old
+  loops, and the subcoder offset is `getSubcoderIndex`'s expression. `encodeInit`
+  runs right after a reset, where the state is a literal state, so it always took
+  the unmatched loop.
+- _Memory._ A pending run of 0xFF is stored instead of counted. It is part of the
+  output, so the buffer's bound doesn't change.
+
+### Price tables in flat arrays, filled node by node
+
+Change, in `range-encoder.ts` and `lzma-encoder.ts`:
+
+1. `bitPrices` is exported as `BIT_PRICES`, and the price helpers index it
+   directly: `prob >>> 4` for a 0 bit, `128 | (prob >>> 4)` for a 1 bit.
+2. `distSlotPrices` and `fullDistPrices` are flat arrays with rows of 64 and 128
+   entries, one row per distance state.
+3. `getBitTreePrices` replaces `getBitTreePrice` and fills the tables of slot and
+   length prices. It computes the price of each node once, instead of once per
+   symbol below it.
+4. `LiteralEncoder.getPrice` contains the two loops of `LiteralSubencoder`,
+   unrolled.
+
+Argument:
+
+- _Indexes._ `prob >>> 4` is in 0..127, so it doesn't overlap bit 7, and
+  `(bit << 7) | (prob >>> 4)` is the constant form for either bit. In a literal
+  the bit is `(s >>> 7) & 1`, so `bit << 7` is `s & 0x80`.
+- _Flat rows._ A slot is below 64 and a full distance below 128, so the rows don't
+  overlap. The copy of the initial prices now covers whole rows. The entries from
+  `distSlotPricesSize` on are never read, because every distance is below
+  `dictSize`.
+- _Tree prices._ A symbol's price is the sum over the nodes on its path. All sums
+  are integers below 2^30, so the order of addition doesn't matter. A node's
+  price is its parent's plus one bit. `lastLeaf >>> (bits - depth)` is the last
+  node at that depth above a requested symbol, so every parent is computed first.
+- _Unrolled loops._ For a literal `s = curByte | 0x100`, step `k` read the node
+  `(s << k) >>> 8`, which is `s >>> (8 - k)`. The matched form repeats the old
+  loop's body eight times, and its last update of `offset` isn't read.
+
+### Matches extended four bytes at a time
+
+Change, in `lz-encoder.ts`, `lzma-encoder-fast.ts` and `lzma-encoder-normal.ts`:
+
+1. Callers that need a match of at least 2 bytes compare the first two bytes
+   themselves and call a match-length function, from length 2, only if both are
+   equal. The last loop of the fast encoder, which needs exactly `limit` bytes,
+   compares the first and the last one.
+2. Repeated matches in `getNextSymbol` and `calcLongRepPrices` are extended with
+   `getLongMatchLen`, which compares four bytes at a time through a `DataView` of
+   the window.
+
+Argument:
+
+- _First bytes._ Each of these sites has a length limit of at least 2 inside the
+  written input, so the bytes compared are bytes that the byte loop could read. If
+  one of the first two differs, the length is 0 or 1, which every caller rejected.
+  A match of `limit` bytes needs its first and last byte to be equal.
+- _Words._ They are compared only while `i + 3 < end`, so only bytes that the byte
+  loop could also read are read. The reads are little-endian on every platform, so
+  the lowest set bit of the XOR lies in the first byte that differs, and its index
+  divided by 8 is that byte's offset.
+
+### Match finder loops
+
+Change, in `bt4.ts`, `hc4.ts` and `hash234.ts`:
+
+1. The search loops of `BT4` and `HC4` contain the byte loop of `getMatchLen`, and
+   keep fields and repeatedly read bytes in locals.
+2. `HC4.skip` adds runs of positions in `insert()`, which accesses the tables of
+   `Hash234` directly and reads each byte and its CRC once.
+
+Argument:
+
+- _Lengths._ The loops visit the indexes `getMatchLen` visits, from the same start
+  to the same limit. In `BT4`, `i` is then `readPos + len`, the index of the
+  ordered comparison that follows. If `i` reaches `end`, the length is at least
+  `niceLenLimit`, and the loop ends before that comparison.
+- _Locals._ Nothing in the search loops writes the fields. `bBest` is read again
+  whenever `lenBest` changes, and `matches.count` is stored on every way out.
+- _Hashes in `insert()`._ It computes the expressions of `calcHashes`: at position
+  `p`, `crc1` is the CRC of `buf[p]`, `b2` is `buf[p + 1]`, `b3` is `buf[p + 2]`
+  and `next` is `p + 3`. The three tables are distinct arrays, so the order of
+  writes between them doesn't matter, and the old `hash4Table` entry is read
+  before it is replaced.
+- _Limits of `insert()`._ `count` is at most `writePos - readPos - 4`, so each
+  position has at least 4 bytes available, and `movePos(4, 4)` would return
+  non-zero for it without touching `pendingSize`. It is at most
+  `MAX_POS - 1 - lzPos`, so `lzPos` never reaches `MAX_POS` inside. What remains
+  of `movePosition()` is the two increments and the wrap of `cyclicPos`. Positions
+  outside those limits take the old path, one at a time.
+
+### Optimum search with packed links and split loops
+
+Change, in `lzma-encoder-normal.ts`:
+
+1. `prev1IsLiteral` and `hasPrev2` are bits 16 and 17 of `optPrev`.
+2. `calc1BytePrices` computes a literal's price only if the price so far plus the
+   price of the bit that announces a literal is below the next position's price,
+   or if literal + rep0 needs it.
+3. `calcNormalMatchPrices` has one loop for lengths 2 to 4 and one for longer
+   lengths. The rare prices that end in literal + rep0 are in `priceLitRep0`, which
+   takes the state after the first match, long rep or not, as a parameter.
+4. `updateOptStateAndReps` returns the state it stores, the callers pass it on, and
+   the rotation of the reps is written out for each of the four cases. `nextState`
+   is a local.
+
+Argument:
+
+- _Flags._ Positions are below 4096, so bits 16 and up are free. `set1` clears both
+  flags, where the old code left `hasPrev2` stale, but that was read only when
+  `prev1IsLiteral` was set, and the two methods that set it also write `hasPrev2`.
+  `convertOpts` carries each position's own link, with its flags, in `link`, read
+  by the statement that read `temp`, before that link is overwritten. The links it
+  writes have no flags, and `getNextSymbol` reads them back as plain positions. A
+  later search reads a position's link as a predecessor only after setting it. The
+  short rep's guard can read an older one, and compares it without the flags, as
+  before.
+- _Skipped literal._ Prices are not negative, and a literal's price includes that
+  of its first bit. So if the bound isn't below the next position's price, the
+  literal's price isn't either, and the old code changed nothing. 0 marks a price
+  that wasn't computed; a real price of 0 would only be computed twice.
+- _Split loops._ Lengths 2, 3 and 4 have distance states 0, 1 and 2, and all longer
+  ones have 3, so from length 5 the distance price is fixed for a match. Both loops
+  visit the lengths and matches in the old order, and each check for literal +
+  rep0 follows the price of the match's full length, as before.
+- _Reps._ For `back` from 0 to 3, the old loops put `prev[back]` first, moved the
+  reps in front of it back by one and left the rest. The four cases are these
+  assignments. The source is another position's block, as the entry "Reps copied
+  with element assignments" says.
+- _State._ Nothing writes `opts.state[optCur]` during the calls that receive it.
+
+### One-shot compression in WebAssembly (prototype)
+
+Change: `wasm/encoder.ts` is a second port of the encoder, with both modes and
+both match finders, written in AssemblyScript. One-shot compression, which is
+`compress()`, `compressString()`, the same methods of `LZMA`, and
+`compressAsync()` without a progress callback, uses it through
+`src/wasm-encoder.ts` unless `endMarker` is set. Streams, other async
+compression, and any failure to compile, allocate or run it use the TypeScript
+encoder.
+
+This entry isn't the full argument that a coder change needs. It lists what
+differs from the TypeScript encoder and why each difference should not change the
+output:
+
+- _The window doesn't move._ The whole input is in memory, and the lookahead is
+  the rest of the input. The TypeScript encoder starts a symbol only with
+  `keepSizeAfter` bytes of lookahead or at the end of the input. No read goes
+  further than that, so both see the same bytes and the same limits.
+- _No normalization._ `compressWithWasm` clears the tables before `lzPos` could
+  reach `MAX_POS`, and never passes an input long enough to reach it in one call.
+- _Reused tables._ As in `BT4.reset` and `HC4.reset`, positions continue
+  `cyclicSize` further, so old entries are too far back to be used.
+- _Words._ `extendMatch` compares 8 bytes only while all of them are below the
+  limit, and the lowest differing byte is the first one, as in `getLongMatchLen`.
+- _Prices._ The tables are always computed, where the TypeScript encoder copies
+  precomputed ones as long as the models have their initial probabilities.
+- _Output bounds._ The output is the last block in memory. An output larger than
+  its block runs past the end of memory and traps, or stays in unused memory.
+  The caller then uses the TypeScript encoder, or gets the correct bytes.
+
+### One-shot decompression in WebAssembly (prototype)
+
+Change: `wasm/decoder.ts` is a second port of the LZMA decoder, written in
+AssemblyScript. `decompress()`, `decompressString()`, `decompressRawLzma1()`, the
+same methods of `LZMA`, and the async forms without a progress callback use it
+through `src/wasm-decoder.ts` for inputs from 1 KiB to 256 MiB. Streams, LZMA2,
+declared sizes above 256 MiB or the output limit, and any failure use the
+TypeScript decoder. An output of unknown size above 256 MiB is therefore decoded
+up to there twice.
+
+Argument:
+
+- _Errors._ An invalid header throws from the same `decodeHeader` as in
+  `AloneDecoder`. The WebAssembly decoder itself reports no error. If it can't
+  finish a stream within the limits, the TypeScript decoder decodes the whole input again,
+  and returns or throws. So it is enough that the WebAssembly decoder accepts only what the
+  TypeScript decoder accepts, with the same output.
+- _Truncated input._ `inPos` never decreases, and a stream is accepted only with
+  `inPos <= inEnd`. So no accepted stream used a byte past the input. The bytes
+  read there are in the same memory, because the output block follows the input
+  and has `OUTPUT_MARGIN` = 512 bytes more than the output. `decode` and
+  `decodeLiterals` check `inPos` before each symbol, except for a match after a
+  literal run and for the end marker. So at most two symbols are read past
+  `inEnd`, with at most one byte for each of their fewer than 100 bits.
+- _End of the stream._ `decode` makes the checks of `AloneDecoder.decode`. At the
+  declared size, the code is 0 after normalizing, or one end marker follows and
+  then the code is 0. An end marker is accepted earlier only for an unknown size or
+  with `tolerateEarlyEndMarker`.
+- _Distances._ The output never wraps, so a match is valid if its distance is
+  below the output size and the dictionary size, which is at least 4 KiB as in
+  `AloneDecoder.start`. There, `LzDecoder` compares with the output size until its
+  buffer wraps, and then with the buffer's length. That is the dictionary size,
+  unless the declared size or the limit is smaller, and then no accepted output is
+  longer than the buffer.
+- _Pausing._ `decode` stops for a larger output only between symbols. All its
+  state is in globals and in memory, below the output's end, so it continues after
+  the memory grows, and in another instance after `save()`, a copy and
+  `restore()`.
+- _Reuse._ An instance is used for many streams, but nothing of an earlier one can
+  be read as data: `start` sets every global and all probabilities in use, the byte
+  before the first literal counts as 0, and a match starts inside the output. Only
+  reads past `inEnd` see old bytes, and such a stream is rejected.
+- _Output bounds._ A symbol starts at least 280 bytes before the end of the output
+  block. A match of `len` bytes writes at most `max(11, len + 7)` bytes, so at most
+  280.
+- _Output limit._ The block grows to at most the smallest limit and 512 bytes.
+  `decode` pauses there only at an output of the limit and 232 bytes or more, so
+  no output within the limit is given up.
+- _Overlapping copies._ In `repeat`, a copy of 8 bytes at a distance `d < 8`
+  writes `d` right bytes. The next one starts `d` further at twice the distance,
+  so it has the same source, which now repeats for `2 * d` bytes. From distance 8
+  on, a copy doesn't overlap its source.
+- _Direct bits._ `decodeMatch` computes the mask from the sign of `code - range`, as
+  `LzmaDecoder.decodeMatch` does. `code >= range` is the same only while
+  `code - range < 2^31`. `code < range` holds before the first direct bit. Halving
+  an odd range `2n + 1` drops its top value, which no encoder produces. A damaged
+  stream can have `code = 2n` there, which leaves `code = range = n` after the
+  bit. From then on `code - range` can grow with each input byte, past `2^31`.
+- _Bits without branches._ `clz(range) & 8` is 8 exactly if `range < 2^24`, because
+  `range` is at least 2^16, as in the range encoder's entry. The next input byte is
+  masked with 0 or 0xFFFFFFFF. For the update of a 1 bit, `(31 - prob) >> 5`
+  rounds down, which is `-(prob >>> 5)`.

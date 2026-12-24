@@ -48,14 +48,6 @@ export class LzDecoder {
 		return this.buf[offset];
 	}
 
-	putByte(byte: number): void {
-		this.buf[this.pos++] = byte;
-
-		if (this.pos === this.buf.length) {
-			this.onBufferEnd();
-		}
-	}
-
 	/** Copies `len` bytes starting `dist + 1` positions back. */
 	repeat(dist: number, len: number): void {
 		const history = this.wrapped ? this.buf.length : this.pos;
@@ -65,27 +57,38 @@ export class LzDecoder {
 
 		while (len > 0) {
 			const buf = this.buf;
-			let back = this.pos - dist - 1;
+			let pos = this.pos;
+			let back = pos - dist - 1;
 			if (back < 0) {
 				back += buf.length;
 			}
 
-			const count = Math.min(len, buf.length - this.pos, buf.length - back);
+			const count = Math.min(len, buf.length - pos, buf.length - back);
+			const end = pos + count;
 
-			if (count <= dist && count >= 32) {
-				// Source and destination don't overlap.
-				buf.copyWithin(this.pos, back, back + count);
-				this.pos += count;
+			if (count < 32) {
+				// A call costs more than it saves here. A forward byte copy
+				// repeats short distances correctly.
+				while (pos < end) {
+					buf[pos++] = buf[back++];
+				}
+			} else if (dist === 0) {
+				buf.fill(buf[back], pos, end);
 			} else {
-				// A forward byte copy repeats short distances correctly.
-				for (let i = 0; i < count; ++i) {
-					buf[this.pos++] = buf[back + i];
+				// The first copy ends before the source overlaps the
+				// destination; each one doubles the bytes that can be copied.
+				let size = Math.min(count, dist + 1);
+				while (pos < end) {
+					buf.copyWithin(pos, back, back + size);
+					pos += size;
+					size = Math.min(size * 2, end - pos);
 				}
 			}
 
+			this.pos = end;
 			len -= count;
 
-			if (this.pos === buf.length) {
+			if (end === buf.length) {
 				this.onBufferEnd();
 			}
 		}

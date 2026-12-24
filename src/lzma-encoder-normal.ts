@@ -10,12 +10,16 @@
  * and `Optimum.java`, by Lasse Collin and Igor Pavlov.
  */
 
-import type {
-	LzEncoder,
-	Matches,
+import {
+	getLongMatchLen,
+	getMatchLen,
+	type LzEncoder,
+	type Matches,
 } from "./lz-encoder.js";
 import {
-	DIST_STATES,
+	ALIGN_MASK,
+	DIST_SLOTS,
+	FULL_DISTANCES,
 	MATCH_LEN_MAX,
 	MATCH_LEN_MIN,
 	REPS,
@@ -25,6 +29,7 @@ import {
 	stateAfterShortRep,
 } from "./lzma-coder.js";
 import {
+	getDistSlot,
 	LzmaEncoder,
 	type LzmaEncoderConfig,
 } from "./lzma-encoder.js";
@@ -37,13 +42,16 @@ export const NORMAL_EXTRA_SIZE_AFTER = OPTS;
 
 const INFINITY_PRICE = 1 << 30;
 
+const PREV1_IS_LITERAL = 1 << 16;
+const HAS_PREV2 = 1 << 17;
+const OPT_PREV_MASK = 0xFFFF;
+
 /**
  * The cheapest known way to arrive at each position. The fields of the
  * Java code's `Optimum` are stored as one typed array each, indexed by
  * position, instead of one object per position; position `i`'s reps are
  * at `reps[i * REPS]`. The arrays start at 0, the initial value of every
- * field (0 is also the value of a new `State`), and booleans are stored as
- * 1 and 0.
+ * field (0 is also the value of a new `State`).
  */
 class Optimums {
 	/** The state after arriving here. */
@@ -53,11 +61,13 @@ class Optimums {
 	/** Cumulative price of arriving to this byte. */
 	readonly price: Int32Array;
 
+	/**
+	 * The Java code's `optPrev` in the low 16 bits, and its booleans
+	 * `prev1IsLiteral` and `hasPrev2` as the flags above.
+	 */
 	readonly optPrev: Int32Array;
 	readonly backPrev: Int32Array;
-	readonly prev1IsLiteral: Uint8Array;
 
-	readonly hasPrev2: Uint8Array;
 	readonly optPrev2: Int32Array;
 	readonly backPrev2: Int32Array;
 
@@ -67,15 +77,8 @@ class Optimums {
 		this.price = new Int32Array(size);
 		this.optPrev = new Int32Array(size);
 		this.backPrev = new Int32Array(size);
-		this.prev1IsLiteral = new Uint8Array(size);
-		this.hasPrev2 = new Uint8Array(size);
 		this.optPrev2 = new Int32Array(size);
 		this.backPrev2 = new Int32Array(size);
-	}
-
-	/** Resets the price. */
-	reset(i: number): void {
-		this.price[i] = INFINITY_PRICE;
 	}
 
 	/** Sets to indicate one LZMA symbol (literal, rep, or match). */
@@ -83,16 +86,13 @@ class Optimums {
 		this.price[i] = newPrice;
 		this.optPrev[i] = optCur;
 		this.backPrev[i] = back;
-		this.prev1IsLiteral[i] = 0;
 	}
 
 	/** Sets to indicate two LZMA symbols of which the first one is a literal. */
 	set2(i: number, newPrice: number, optCur: number, back: number): void {
 		this.price[i] = newPrice;
-		this.optPrev[i] = optCur + 1;
+		this.optPrev[i] = (optCur + 1) | PREV1_IS_LITERAL;
 		this.backPrev[i] = back;
-		this.prev1IsLiteral[i] = 1;
-		this.hasPrev2[i] = 0;
 	}
 
 	/**
@@ -101,10 +101,8 @@ class Optimums {
 	 */
 	set3(i: number, newPrice: number, optCur: number, back2: number, len2: number, back: number): void {
 		this.price[i] = newPrice;
-		this.optPrev[i] = optCur + len2 + 1;
+		this.optPrev[i] = (optCur + len2 + 1) | PREV1_IS_LITERAL | HAS_PREV2;
 		this.backPrev[i] = back;
-		this.prev1IsLiteral[i] = 1;
-		this.hasPrev2[i] = 1;
 		this.optPrev2[i] = optCur;
 		this.backPrev2[i] = back2;
 	}
@@ -130,9 +128,6 @@ export class LzmaEncoderNormal extends LzmaEncoder {
 	// again on each function call.
 	private readonly repLens = new Int32Array(REPS);
 
-	/** State after the symbols being priced, as in the Java code. */
-	private nextState = 0;
-
 	constructor(rc: RangeEncoder, lz: LzEncoder, config: LzmaEncoderNormalConfig) {
 		super(rc, lz, config);
 
@@ -152,44 +147,55 @@ export class LzmaEncoderNormal extends LzmaEncoder {
 	 * in later calls to `getNextSymbol()`.
 	 */
 	private convertOpts(): number {
-		this.optEnd = this.optCur;
+		const opts = this.opts;
+		const optPrevs = opts.optPrev;
+		const backPrevs = opts.backPrev;
+		const optPrev2 = opts.optPrev2;
+		const backPrev2 = opts.backPrev2;
 
-		let optPrev = this.opts.optPrev[this.optCur];
+		let optCur = this.optCur;
+		this.optEnd = optCur;
+
+		let link = optPrevs[optCur];
 
 		do {
-			const cur = this.optCur;
+			const cur = optCur;
+			let optPrev = link & OPT_PREV_MASK;
 
-			if (this.opts.prev1IsLiteral[cur] !== 0) {
-				this.opts.optPrev[optPrev] = this.optCur;
-				this.opts.backPrev[optPrev] = -1;
-				this.optCur = optPrev--;
+			if ((link & PREV1_IS_LITERAL) !== 0) {
+				optPrevs[optPrev] = optCur;
+				backPrevs[optPrev] = -1;
+				optCur = optPrev--;
 
-				if (this.opts.hasPrev2[cur] !== 0) {
-					this.opts.optPrev[optPrev] = optPrev + 1;
-					this.opts.backPrev[optPrev] = this.opts.backPrev2[cur];
-					this.optCur = optPrev;
-					optPrev = this.opts.optPrev2[cur];
+				if ((link & HAS_PREV2) !== 0) {
+					optPrevs[optPrev] = optPrev + 1;
+					backPrevs[optPrev] = backPrev2[cur];
+					optCur = optPrev;
+					optPrev = optPrev2[cur];
 				}
 			}
 
-			const temp = this.opts.optPrev[optPrev];
-			this.opts.optPrev[optPrev] = this.optCur;
-			this.optCur = optPrev;
-			optPrev = temp;
-		} while (this.optCur > 0);
+			link = optPrevs[optPrev];
+			optPrevs[optPrev] = optCur;
+			optCur = optPrev;
+		} while (optCur > 0);
 
-		this.optCur = this.opts.optPrev[0];
-		this.back = this.opts.backPrev[this.optCur];
-		return this.optCur;
+		optCur = optPrevs[0];
+		this.optCur = optCur;
+		this.back = backPrevs[optCur];
+		return optCur;
 	}
 
 	protected getNextSymbol(): number {
+		const opts = this.opts;
+
 		// If there are pending symbols from an earlier call to this
 		// function, return those symbols first.
 		if (this.optCur < this.optEnd) {
-			const len = this.opts.optPrev[this.optCur] - this.optCur;
-			this.optCur = this.opts.optPrev[this.optCur];
-			this.back = this.opts.backPrev[this.optCur];
+			const nextCur = opts.optPrev[this.optCur];
+			const len = nextCur - this.optCur;
+			this.optCur = nextCur;
+			this.back = opts.backPrev[nextCur];
 			return len;
 		}
 
@@ -201,44 +207,56 @@ export class LzmaEncoderNormal extends LzmaEncoder {
 			this.matches = this.getMatches();
 		}
 
+		const lz = this.lz;
+
 		// Get the number of bytes available in the dictionary, but
 		// not more than the maximum match length. If there aren't
 		// enough bytes remaining to encode a match at all, return
 		// immediately to encode this byte as a literal.
-		let avail = Math.min(this.lz.getAvail(), MATCH_LEN_MAX);
+		let avail = Math.min(lz.getAvail(), MATCH_LEN_MAX);
 		if (avail < MATCH_LEN_MIN) {
 			return 1;
 		}
 
+		const buf = lz.buf;
+		let pos = lz.getPos();
+		const curByte = buf[pos];
+		const nextByte = buf[pos + 1];
+		const thisReps = this.reps;
+		const repLens = this.repLens;
+
 		// Get the lengths of repeated matches.
 		let repBest = 0;
 		for (let rep = 0; rep < REPS; ++rep) {
-			this.repLens[rep] = this.lz.getMatchLen(0, this.reps[rep], avail);
-
-			if (this.repLens[rep] < MATCH_LEN_MIN) {
-				this.repLens[rep] = 0;
+			const delta = thisReps[rep] + 1;
+			if (buf[pos - delta] !== curByte || buf[pos + 1 - delta] !== nextByte) {
+				repLens[rep] = 0;
 				continue;
 			}
 
-			if (this.repLens[rep] > this.repLens[repBest]) {
+			const len = getLongMatchLen(buf, lz.view, pos, delta, 2, avail);
+			repLens[rep] = len;
+
+			if (len > repLens[repBest]) {
 				repBest = rep;
 			}
 		}
 
 		// Return if the best repeated match is at least niceLen bytes long.
-		if (this.repLens[repBest] >= this.niceLen) {
+		if (repLens[repBest] >= this.niceLen) {
 			this.back = repBest;
-			this.skip(this.repLens[repBest] - 1);
-			return this.repLens[repBest];
+			this.skip(repLens[repBest] - 1);
+			return repLens[repBest];
 		}
 
 		// Initialize mainLen and mainDist to the longest match found
 		// by the match finder.
 		let mainLen = 0;
 		let mainDist = 0;
-		if (this.matches.count > 0) {
-			mainLen = this.matches.len[this.matches.count - 1];
-			mainDist = this.matches.dist[this.matches.count - 1];
+		const matches = this.matches;
+		if (matches.count > 0) {
+			mainLen = matches.len[matches.count - 1];
+			mainDist = matches.dist[matches.count - 1];
 
 			// Return if it is at least niceLen bytes long.
 			if (mainLen >= this.niceLen) {
@@ -248,43 +266,44 @@ export class LzmaEncoderNormal extends LzmaEncoder {
 			}
 		}
 
-		const curByte = this.lz.getByte(0);
-		const matchByte = this.lz.getByte(this.reps[0] + 1);
+		const matchByte = buf[pos - thisReps[0] - 1];
 
 		// If the match finder found no matches and this byte cannot be
 		// encoded as a repeated match (short or long), we must be return
 		// to have the byte encoded as a literal.
-		if (mainLen < MATCH_LEN_MIN && curByte !== matchByte && this.repLens[repBest] < MATCH_LEN_MIN) {
+		if (mainLen < MATCH_LEN_MIN && curByte !== matchByte && repLens[repBest] < MATCH_LEN_MIN) {
 			return 1;
 		}
 
-		let pos = this.lz.getPos();
 		let posState = pos & this.posMask;
+		const curState = this.state.get();
+		const optPrice = opts.price;
 
 		// Calculate the price of encoding the current byte as a literal.
 		{
-			const prevByte = this.lz.getByte(1);
-			const literalPrice = this.literalEncoder.getPrice(curByte, matchByte, prevByte, pos, this.state.get());
-			this.opts.set1(1, literalPrice, 0, -1);
+			const prevByte = buf[pos - 1];
+			const literalPrice = this.literalEncoder.getPrice(curByte, matchByte, prevByte, pos, curState);
+			opts.set1(1, literalPrice, 0, -1);
 		}
 
-		let anyMatchPrice = this.getAnyMatchPrice(this.state.get(), posState);
-		let anyRepPrice = this.getAnyRepPrice(anyMatchPrice, this.state.get());
+		let anyMatchPrice = this.getAnyMatchPrice(curState, posState);
+		let anyRepPrice = this.getAnyRepPrice(anyMatchPrice, curState);
 
 		// If it is possible to encode this byte as a short rep, see if
 		// it is cheaper than encoding it as a literal.
 		if (matchByte === curByte) {
-			const shortRepPrice = this.getShortRepPrice(anyRepPrice, this.state.get(), posState);
-			if (shortRepPrice < this.opts.price[1]) {
-				this.opts.set1(1, shortRepPrice, 0, 0);
+			const shortRepPrice = this.getShortRepPrice(anyRepPrice, curState, posState);
+			if (shortRepPrice < optPrice[1]) {
+				opts.set1(1, shortRepPrice, 0, 0);
 			}
 		}
 
 		// Return if there is neither normal nor long repeated match. Use
 		// a short match instead of a literal if is is possible and cheaper.
-		this.optEnd = Math.max(mainLen, this.repLens[repBest]);
-		if (this.optEnd < MATCH_LEN_MIN) {
-			this.back = this.opts.backPrev[1];
+		const initOptEnd = Math.max(mainLen, repLens[repBest]);
+		this.optEnd = initOptEnd;
+		if (initOptEnd < MATCH_LEN_MIN) {
+			this.back = opts.backPrev[1];
 			return 1;
 		}
 
@@ -296,52 +315,64 @@ export class LzmaEncoderNormal extends LzmaEncoder {
 		// Initialize the state and reps of this position in opts[].
 		// updateOptStateAndReps() will need these to get the new
 		// state and reps for the next byte.
-		this.opts.state[0] = this.state.get();
-		this.opts.reps.set(this.reps, 0);
+		opts.state[0] = curState;
+		const optReps = opts.reps;
+		optReps[0] = thisReps[0];
+		optReps[1] = thisReps[1];
+		optReps[2] = thisReps[2];
+		optReps[3] = thisReps[3];
 
 		// Initialize the prices for latter opts that will be used below.
-		for (let i = this.optEnd; i >= MATCH_LEN_MIN; --i) {
-			this.opts.reset(i);
+		for (let i = initOptEnd; i >= MATCH_LEN_MIN; --i) {
+			optPrice[i] = INFINITY_PRICE;
 		}
+
+		const repLenPrices = this.repLenEncoder.getPriceRow(posState);
 
 		// Calculate the prices of repeated matches of all lengths.
 		for (let rep = 0; rep < REPS; ++rep) {
-			let repLen = this.repLens[rep];
+			let repLen = repLens[rep];
 			if (repLen < MATCH_LEN_MIN) {
 				continue;
 			}
 
-			const longRepPrice = this.getLongRepPrice(anyRepPrice, rep, this.state.get(), posState);
+			const longRepPrice = this.getLongRepPrice(anyRepPrice, rep, curState, posState);
 			do {
-				const price = longRepPrice + this.repLenEncoder.getPrice(repLen, posState);
-				if (price < this.opts.price[repLen]) {
-					this.opts.set1(repLen, price, 0, rep);
+				const price = longRepPrice + repLenPrices[repLen - MATCH_LEN_MIN];
+				if (price < optPrice[repLen]) {
+					opts.set1(repLen, price, 0, rep);
 				}
 			} while (--repLen >= MATCH_LEN_MIN);
 		}
 
 		// Calculate the prices of normal matches that are longer than rep0.
 		{
-			let len = Math.max(this.repLens[0] + 1, MATCH_LEN_MIN);
+			let len = Math.max(repLens[0] + 1, MATCH_LEN_MIN);
 			if (len <= mainLen) {
-				const normalMatchPrice = this.getNormalMatchPrice(anyMatchPrice, this.state.get());
+				const normalMatchPrice = this.getNormalMatchPrice(anyMatchPrice, curState);
+				const matchLens = matches.len;
+				const matchDists = matches.dist;
+				const matchLenPrices = this.matchLenEncoder.getPriceRow(posState);
 
 				// Set i to the index of the shortest match that is
 				// at least len bytes long.
 				let i = 0;
-				while (len > this.matches.len[i]) {
+				while (len > matchLens[i]) {
 					++i;
 				}
 
 				while (true) {
-					const dist = this.matches.dist[i];
-					const price = this.getMatchAndLenPrice(normalMatchPrice, dist, len, posState);
-					if (price < this.opts.price[len]) {
-						this.opts.set1(len, price, 0, dist + REPS);
+					const dist = matchDists[i];
+					const matchLen = matchLens[i];
+					const price = normalMatchPrice
+						+ matchLenPrices[len - MATCH_LEN_MIN]
+						+ this.getDistPrice(len < 6 ? len - MATCH_LEN_MIN : 3, dist);
+					if (price < optPrice[len]) {
+						opts.set1(len, price, 0, dist + REPS);
 					}
 
-					if (len === this.matches.len[i]) {
-						if (++i === this.matches.count) {
+					if (len === matchLen) {
+						if (++i === matches.count) {
 							break;
 						}
 					}
@@ -351,14 +382,15 @@ export class LzmaEncoderNormal extends LzmaEncoder {
 			}
 		}
 
-		avail = Math.min(this.lz.getAvail(), OPTS - 1);
+		avail = Math.min(lz.getAvail(), OPTS - 1);
 
 		// Get matches for later bytes and optimize the use of LZMA symbols
 		// by calculating the prices and picking the cheapest symbol
 		// combinations.
 		while (++this.optCur < this.optEnd) {
-			this.matches = this.getMatches();
-			if (this.matches.count > 0 && this.matches.len[this.matches.count - 1] >= this.niceLen) {
+			const curMatches = this.getMatches();
+			this.matches = curMatches;
+			if (curMatches.count > 0 && curMatches.len[curMatches.count - 1] >= this.niceLen) {
 				break;
 			}
 
@@ -366,17 +398,17 @@ export class LzmaEncoderNormal extends LzmaEncoder {
 			++pos;
 			posState = pos & this.posMask;
 
-			this.updateOptStateAndReps();
-			anyMatchPrice = this.opts.price[this.optCur]
-				+ this.getAnyMatchPrice(this.opts.state[this.optCur], posState);
-			anyRepPrice = this.getAnyRepPrice(anyMatchPrice, this.opts.state[this.optCur]);
+			const optState = this.updateOptStateAndReps();
+			anyMatchPrice = optPrice[this.optCur]
+				+ this.getAnyMatchPrice(optState, posState);
+			anyRepPrice = this.getAnyRepPrice(anyMatchPrice, optState);
 
-			this.calc1BytePrices(pos, posState, avail, anyRepPrice);
+			this.calc1BytePrices(pos, posState, avail, anyRepPrice, optState);
 
 			if (avail >= MATCH_LEN_MIN) {
-				const startLen = this.calcLongRepPrices(pos, posState, avail, anyRepPrice);
-				if (this.matches.count > 0) {
-					this.calcNormalMatchPrices(pos, posState, avail, anyMatchPrice, startLen);
+				const startLen = this.calcLongRepPrices(pos, posState, avail, anyRepPrice, optState);
+				if (curMatches.count > 0) {
+					this.calcNormalMatchPrices(pos, posState, avail, anyMatchPrice, startLen, optState);
 				}
 			}
 		}
@@ -385,108 +417,132 @@ export class LzmaEncoderNormal extends LzmaEncoder {
 	}
 
 	/** Updates the state and reps for the current byte in the opts array. */
-	private updateOptStateAndReps(): void {
-		let optPrev = this.opts.optPrev[this.optCur];
+	private updateOptStateAndReps(): number {
+		const opts = this.opts;
+		const optCur = this.optCur;
+		const states = opts.state;
+		const reps = opts.reps;
 
-		if (this.opts.prev1IsLiteral[this.optCur] !== 0) {
+		const link = opts.optPrev[optCur];
+		const isPrev1Lit = (link & PREV1_IS_LITERAL) !== 0;
+		const hasPrev2 = (link & HAS_PREV2) !== 0;
+		let optPrev = link & OPT_PREV_MASK;
+		let state: number;
+
+		if (isPrev1Lit) {
 			--optPrev;
 
-			if (this.opts.hasPrev2[this.optCur] !== 0) {
-				this.opts.state[this.optCur] = this.opts.state[this.opts.optPrev2[this.optCur]];
-				if (this.opts.backPrev2[this.optCur] < REPS) {
-					this.opts.state[this.optCur] = stateAfterLongRep(this.opts.state[this.optCur]);
-				} else {
-					this.opts.state[this.optCur] = stateAfterMatch(this.opts.state[this.optCur]);
-				}
+			if (hasPrev2) {
+				state = states[opts.optPrev2[optCur]];
+				state = opts.backPrev2[optCur] < REPS ? stateAfterLongRep(state) : stateAfterMatch(state);
 			} else {
-				this.opts.state[this.optCur] = this.opts.state[optPrev];
+				state = states[optPrev];
 			}
 
-			this.opts.state[this.optCur] = stateAfterLiteral(this.opts.state[this.optCur]);
+			state = stateAfterLiteral(state);
 		} else {
-			this.opts.state[this.optCur] = this.opts.state[optPrev];
+			state = states[optPrev];
 		}
 
-		if (optPrev === this.optCur - 1) {
+		const curOff = optCur * REPS;
+
+		if (optPrev === optCur - 1) {
 			// Must be either a short rep or a literal.
-			if (this.opts.backPrev[this.optCur] === 0) {
-				this.opts.state[this.optCur] = stateAfterShortRep(this.opts.state[this.optCur]);
-			} else {
-				this.opts.state[this.optCur] = stateAfterLiteral(this.opts.state[this.optCur]);
-			}
+			state = opts.backPrev[optCur] === 0 ? stateAfterShortRep(state) : stateAfterLiteral(state);
+			states[optCur] = state;
 
 			// Element assignments: with four reps, they were measured faster
 			// than copyWithin.
-			const reps = this.opts.reps;
-			const curRepsOffset = this.optCur * REPS;
-			const prevRepsOffset = optPrev * REPS;
-			reps[curRepsOffset] = reps[prevRepsOffset];
-			reps[curRepsOffset + 1] = reps[prevRepsOffset + 1];
-			reps[curRepsOffset + 2] = reps[prevRepsOffset + 2];
-			reps[curRepsOffset + 3] = reps[prevRepsOffset + 3];
+			const prevOff = optPrev * REPS;
+			reps[curOff] = reps[prevOff];
+			reps[curOff + 1] = reps[prevOff + 1];
+			reps[curOff + 2] = reps[prevOff + 2];
+			reps[curOff + 3] = reps[prevOff + 3];
 		} else {
 			let back: number;
-			if (this.opts.prev1IsLiteral[this.optCur] !== 0 && this.opts.hasPrev2[this.optCur] !== 0) {
-				optPrev = this.opts.optPrev2[this.optCur];
-				back = this.opts.backPrev2[this.optCur];
-				this.opts.state[this.optCur] = stateAfterLongRep(this.opts.state[this.optCur]);
+			if (hasPrev2) {
+				optPrev = opts.optPrev2[optCur];
+				back = opts.backPrev2[optCur];
+				state = stateAfterLongRep(state);
 			} else {
-				back = this.opts.backPrev[this.optCur];
-				if (back < REPS) {
-					this.opts.state[this.optCur] = stateAfterLongRep(this.opts.state[this.optCur]);
-				} else {
-					this.opts.state[this.optCur] = stateAfterMatch(this.opts.state[this.optCur]);
-				}
+				back = opts.backPrev[optCur];
+				state = back < REPS ? stateAfterLongRep(state) : stateAfterMatch(state);
 			}
+
+			states[optCur] = state;
+			const prevOff = optPrev * REPS;
 
 			if (back < REPS) {
-				this.opts.reps[this.optCur * REPS] = this.opts.reps[optPrev * REPS + back];
-
-				let rep: number;
-				for (rep = 1; rep <= back; ++rep) {
-					this.opts.reps[this.optCur * REPS + rep] = this.opts.reps[optPrev * REPS + rep - 1];
-				}
-
-				for (; rep < REPS; ++rep) {
-					this.opts.reps[this.optCur * REPS + rep] = this.opts.reps[optPrev * REPS + rep];
+				if (back === 0) {
+					reps[curOff] = reps[prevOff];
+					reps[curOff + 1] = reps[prevOff + 1];
+					reps[curOff + 2] = reps[prevOff + 2];
+					reps[curOff + 3] = reps[prevOff + 3];
+				} else if (back === 1) {
+					reps[curOff] = reps[prevOff + 1];
+					reps[curOff + 1] = reps[prevOff];
+					reps[curOff + 2] = reps[prevOff + 2];
+					reps[curOff + 3] = reps[prevOff + 3];
+				} else if (back === 2) {
+					reps[curOff] = reps[prevOff + 2];
+					reps[curOff + 1] = reps[prevOff];
+					reps[curOff + 2] = reps[prevOff + 1];
+					reps[curOff + 3] = reps[prevOff + 3];
+				} else {
+					reps[curOff] = reps[prevOff + 3];
+					reps[curOff + 1] = reps[prevOff];
+					reps[curOff + 2] = reps[prevOff + 1];
+					reps[curOff + 3] = reps[prevOff + 2];
 				}
 			} else {
-				const reps = this.opts.reps;
-				const curRepsOffset = this.optCur * REPS;
-				const prevRepsOffset = optPrev * REPS;
-				reps[curRepsOffset] = back - REPS;
-				reps[curRepsOffset + 1] = reps[prevRepsOffset];
-				reps[curRepsOffset + 2] = reps[prevRepsOffset + 1];
-				reps[curRepsOffset + 3] = reps[prevRepsOffset + 2];
+				reps[curOff] = back - REPS;
+				reps[curOff + 1] = reps[prevOff];
+				reps[curOff + 2] = reps[prevOff + 1];
+				reps[curOff + 3] = reps[prevOff + 2];
 			}
 		}
+
+		return state;
 	}
 
 	/** Calculates prices of a literal, a short rep, and literal + rep0. */
-	private calc1BytePrices(pos: number, posState: number, avail: number, anyRepPrice: number): void {
+	private calc1BytePrices(pos: number, posState: number, avail: number, anyRepPrice: number, optState: number): void {
 		// This will be set to true if using a literal or a short rep.
 		let nextIsByte = false;
 
-		const curByte = this.lz.getByte(0);
-		const matchByte = this.lz.getByte(this.opts.reps[this.optCur * REPS] + 1);
+		const opts = this.opts;
+		const optPrice = opts.price;
+		const optCur = this.optCur;
+		const nextIdx = optCur + 1;
+		const lz = this.lz;
+		const buf = lz.buf;
+		const readPos = lz.getPos();
+		const rep0 = opts.reps[optCur * REPS];
 
-		// Try a literal.
-		const literalPrice = this.opts.price[this.optCur]
-			+ this.literalEncoder.getPrice(curByte, matchByte, this.lz.getByte(1), pos, this.opts.state[this.optCur]);
-		if (literalPrice < this.opts.price[this.optCur + 1]) {
-			this.opts.set1(this.optCur + 1, literalPrice, this.optCur, -1);
-			nextIsByte = true;
+		const curByte = buf[readPos];
+		const matchByte = buf[readPos - rep0 - 1];
+
+		// Try a literal. Its first bit alone often costs too much already.
+		const curPrice = optPrice[optCur];
+		let literalPrice = 0;
+		if (curPrice + this.getAnyLiteralPrice(optState, posState) < optPrice[nextIdx]) {
+			literalPrice = curPrice
+				+ this.literalEncoder.getPrice(curByte, matchByte, buf[readPos - 1], pos, optState);
+			if (literalPrice < optPrice[nextIdx]) {
+				opts.set1(nextIdx, literalPrice, optCur, -1);
+				nextIsByte = true;
+			}
 		}
 
 		// Try a short rep.
 		if (
 			matchByte === curByte
-			&& (this.opts.optPrev[this.optCur + 1] === this.optCur
-				|| this.opts.backPrev[this.optCur + 1] !== 0)
+			&& ((opts.optPrev[nextIdx] & OPT_PREV_MASK) === optCur
+				|| opts.backPrev[nextIdx] !== 0)
 		) {
-			const shortRepPrice = this.getShortRepPrice(anyRepPrice, this.opts.state[this.optCur], posState);
-			if (shortRepPrice <= this.opts.price[this.optCur + 1]) {
-				this.opts.set1(this.optCur + 1, shortRepPrice, this.optCur, 0);
+			const shortRepPrice = this.getShortRepPrice(anyRepPrice, optState, posState);
+			if (shortRepPrice <= optPrice[nextIdx]) {
+				opts.set1(nextIdx, shortRepPrice, optCur, 0);
 				nextIsByte = true;
 			}
 		}
@@ -494,23 +550,32 @@ export class LzmaEncoderNormal extends LzmaEncoder {
 		// If neither a literal nor a short rep was the cheapest choice,
 		// try literal + long rep0.
 		if (!nextIsByte && matchByte !== curByte && avail > MATCH_LEN_MIN) {
-			const lenLimit = Math.min(this.niceLen, avail - 1);
-			const len = this.lz.getMatchLen(1, this.opts.reps[this.optCur * REPS], lenLimit);
+			const off2 = readPos + 1;
+			const delta = rep0 + 1;
 
-			if (len >= MATCH_LEN_MIN) {
-				this.nextState = this.opts.state[this.optCur];
-				this.nextState = stateAfterLiteral(this.nextState);
-				const nextPosState = (pos + 1) & this.posMask;
-				const price = literalPrice
-					+ this.getLongRepAndLenPrice(0, len, this.nextState, nextPosState);
+			if (buf[off2] === buf[off2 - delta] && buf[off2 + 1] === buf[off2 + 1 - delta]) {
+				const lenLimit = Math.min(this.niceLen, avail - 1);
+				const len = getMatchLen(buf, off2, delta, 2, lenLimit);
 
-				const i = this.optCur + 1 + len;
-				while (this.optEnd < i) {
-					this.opts.reset(++this.optEnd);
+				if (literalPrice === 0) {
+					literalPrice = curPrice
+						+ this.literalEncoder.getPrice(curByte, matchByte, buf[readPos - 1], pos, optState);
 				}
 
-				if (price < this.opts.price[i]) {
-					this.opts.set2(i, price, this.optCur, 0);
+				const nextState = stateAfterLiteral(optState);
+				const nextPosState = (pos + 1) & this.posMask;
+				const price = literalPrice
+					+ this.getLongRepAndLenPrice(0, len, nextState, nextPosState);
+
+				const i = optCur + 1 + len;
+				let optEnd = this.optEnd;
+				while (optEnd < i) {
+					optPrice[++optEnd] = INFINITY_PRICE;
+				}
+				this.optEnd = optEnd;
+
+				if (price < optPrice[i]) {
+					opts.set2(i, price, optCur, 0);
 				}
 			}
 		}
@@ -519,13 +584,20 @@ export class LzmaEncoderNormal extends LzmaEncoder {
 	/**
 	 * Calculates prices of long rep and long rep + literal + rep0.
 	 */
-	private calcLongRepPrices(pos: number, posState: number, avail: number, anyRepPrice: number): number {
+	private calcLongRepPrices(pos: number, posState: number, avail: number, anyRepPrice: number, optState: number): number {
 		// Read once per call: this runs for every position of the optimum
 		// search, and re-reading these on every use was measurably slower.
 		const opts = this.opts;
 		const optPrice = opts.price;
+		const optPrev = opts.optPrev;
+		const backPrev = opts.backPrev;
+		const optReps = opts.reps;
 		const optCur = this.optCur;
 		const lz = this.lz;
+		const buf = lz.buf;
+		const readPos = lz.getPos();
+		const b0 = buf[readPos];
+		const b1 = buf[readPos + 1];
 		const repsOffset = optCur * REPS;
 		const lenPrices = this.repLenEncoder.getPriceRow(posState);
 
@@ -533,22 +605,30 @@ export class LzmaEncoderNormal extends LzmaEncoder {
 		const lenLimit = Math.min(avail, this.niceLen);
 
 		for (let rep = 0; rep < REPS; ++rep) {
-			const dist = opts.reps[repsOffset + rep];
-			const len = lz.getMatchLen(0, dist, lenLimit);
-			if (len < MATCH_LEN_MIN) {
+			const dist = optReps[repsOffset + rep];
+			const delta = dist + 1;
+			if (buf[readPos - delta] !== b0 || buf[readPos + 1 - delta] !== b1) {
 				continue;
 			}
 
-			while (this.optEnd < optCur + len) {
-				opts.reset(++this.optEnd);
-			}
+			const len = getLongMatchLen(buf, lz.view, readPos, delta, 2, lenLimit);
 
-			const longRepPrice = this.getLongRepPrice(anyRepPrice, rep, opts.state[optCur], posState);
+			let optEnd = this.optEnd;
+			const targetOptEnd = optCur + len;
+			while (optEnd < targetOptEnd) {
+				optPrice[++optEnd] = INFINITY_PRICE;
+			}
+			this.optEnd = optEnd;
+
+			const longRepPrice = this.getLongRepPrice(anyRepPrice, rep, optState, posState);
 
 			for (let i = len; i >= MATCH_LEN_MIN; --i) {
 				const price = longRepPrice + lenPrices[i - MATCH_LEN_MIN];
-				if (price < optPrice[optCur + i]) {
-					opts.set1(optCur + i, price, optCur, rep);
+				const idx = optCur + i;
+				if (price < optPrice[idx]) {
+					optPrice[idx] = price;
+					optPrev[idx] = optCur;
+					backPrev[idx] = rep;
 				}
 			}
 
@@ -565,51 +645,67 @@ export class LzmaEncoderNormal extends LzmaEncoder {
 				len2Limit = this.niceLen;
 			}
 
-			const len2 = lz.getMatchLen(len + 1, dist, len2Limit);
-
-			if (len2 >= MATCH_LEN_MIN) {
-				// Rep
-				let price = longRepPrice + lenPrices[len - MATCH_LEN_MIN];
-				this.nextState = opts.state[optCur];
-				this.nextState = stateAfterLongRep(this.nextState);
-
-				// Literal
-				const curByte = lz.getByteAt(len, 0);
-				const matchByte = lz.getByte(0); // lz.getByteAt(len, len)
-				const prevByte = lz.getByteAt(len, 1);
-				price += this.literalEncoder.getPrice(curByte, matchByte, prevByte, pos + len, this.nextState);
-				this.nextState = stateAfterLiteral(this.nextState);
-
-				// Rep0
-				const nextPosState = (pos + len + 1) & this.posMask;
-				price += this.getLongRepAndLenPrice(0, len2, this.nextState, nextPosState);
-
-				const i = optCur + len + 1 + len2;
-				while (this.optEnd < i) {
-					opts.reset(++this.optEnd);
-				}
-
-				if (price < optPrice[i]) {
-					opts.set3(i, price, optCur, rep, len, 0);
-				}
+			const off2 = readPos + len + 1;
+			if (buf[off2] === buf[off2 - delta] && buf[off2 + 1] === buf[off2 + 1 - delta]) {
+				this.priceLitRep0(pos, optCur, stateAfterLongRep(optState), rep, len, delta, len2Limit, longRepPrice + lenPrices[len - MATCH_LEN_MIN]);
 			}
 		}
 
 		return startLen;
 	}
 
+	/** Cold path for long rep or normal match + literal + rep0 (only entered when 2+ bytes match after the literal). */
+	private priceLitRep0(
+		pos: number,
+		optCur: number,
+		state: number,
+		back: number,
+		len: number,
+		delta: number,
+		len2Limit: number,
+		firstPrice: number,
+	): void {
+		const buf = this.lz.buf;
+		const readPos = this.lz.getPos();
+		const len2 = getMatchLen(buf, readPos + len + 1, delta, 2, len2Limit);
+
+		const price = firstPrice
+			+ this.literalEncoder.getPrice(buf[readPos + len], buf[readPos], buf[readPos + len - 1], pos + len, state)
+			+ this.getLongRepAndLenPrice(0, len2, stateAfterLiteral(state), (pos + len + 1) & this.posMask);
+
+		const i = optCur + len + 1 + len2;
+		const opts = this.opts;
+		const optPrice = opts.price;
+		let optEnd = this.optEnd;
+		while (optEnd < i) {
+			optPrice[++optEnd] = INFINITY_PRICE;
+		}
+		this.optEnd = optEnd;
+
+		if (price < optPrice[i]) {
+			opts.set3(i, price, optCur, back, len, 0);
+		}
+	}
+
 	/**
 	 * Calculates prices of a normal match and normal match + literal + rep0.
 	 */
-	private calcNormalMatchPrices(pos: number, posState: number, avail: number, anyMatchPrice: number, startLen: number): void {
+	private calcNormalMatchPrices(pos: number, posState: number, avail: number, anyMatchPrice: number, startLen: number, optState: number): void {
 		const matches = this.matches;
 		const matchLens = matches.len;
 		const matchDists = matches.dist;
 		const opts = this.opts;
 		const optPrice = opts.price;
+		const optPrev = opts.optPrev;
+		const backPrev = opts.backPrev;
 		const optCur = this.optCur;
 		const lz = this.lz;
+		const buf = lz.buf;
+		const readPos = lz.getPos();
 		const lenPrices = this.matchLenEncoder.getPriceRow(posState);
+		const fullDistPrices = this.fullDistPrices;
+		const distSlotPrices = this.distSlotPrices;
+		const alignPrices = this.alignPrices;
 
 		// If the longest match is so long that it would not fit into
 		// the opts array, shorten the matches.
@@ -623,80 +719,115 @@ export class LzmaEncoderNormal extends LzmaEncoder {
 		}
 
 		const count = matches.count;
-		if (matchLens[count - 1] < startLen) {
+		const maxLen = matchLens[count - 1];
+		if (maxLen < startLen) {
 			return;
 		}
 
-		while (this.optEnd < optCur + matchLens[count - 1]) {
-			opts.reset(++this.optEnd);
+		let optEnd = this.optEnd;
+		const targetOptEnd = optCur + maxLen;
+		while (optEnd < targetOptEnd) {
+			optPrice[++optEnd] = INFINITY_PRICE;
 		}
+		this.optEnd = optEnd;
 
-		const normalMatchPrice = this.getNormalMatchPrice(anyMatchPrice, opts.state[optCur]);
+		const normalMatchPrice = this.getNormalMatchPrice(anyMatchPrice, optState);
 
 		let match = 0;
 		while (startLen > matchLens[match]) {
 			++match;
 		}
 
-		let dist = matchDists[match];
-		let longMatchDistPrice = this.getDistPrice(DIST_STATES - 1, dist);
+		let len = startLen;
 
-		for (let len = startLen;; ++len) {
-			// Calculate the price of a match of len bytes from the nearest
-			// possible distance.
-			// From length 5 up, getDistState(len) stays at DIST_STATES - 1, so the
-			// distance price is the one computed once per match.
-			const distPrice = len < DIST_STATES + MATCH_LEN_MIN - 1 ? this.getDistPrice(len - MATCH_LEN_MIN, dist) : longMatchDistPrice;
-			const matchAndLenPrice = normalMatchPrice + lenPrices[len - MATCH_LEN_MIN] + distPrice;
-			if (matchAndLenPrice < optPrice[optCur + len]) {
-				opts.set1(optCur + len, matchAndLenPrice, optCur, dist + REPS);
+		// Lengths 2-4 have per-length distance states (0, 1, 2).
+		while (len < 5) {
+			const matchLen = matchLens[match];
+			const dist = matchDists[match];
+			const back = dist + REPS;
+			const shortEnd = matchLen < 5 ? matchLen : 4;
+			let lastPrice = 0;
+
+			if (dist < FULL_DISTANCES) {
+				do {
+					lastPrice = normalMatchPrice + lenPrices[len - MATCH_LEN_MIN] + fullDistPrices[((len - MATCH_LEN_MIN) << 7) + dist];
+					const idx = optCur + len;
+					if (lastPrice < optPrice[idx]) {
+						optPrice[idx] = lastPrice;
+						optPrev[idx] = optCur;
+						backPrev[idx] = back;
+					}
+				} while (++len <= shortEnd);
+			} else {
+				const distSlot = getDistSlot(dist);
+				const baseAlignPrice = normalMatchPrice + alignPrices[dist & ALIGN_MASK];
+				do {
+					lastPrice = baseAlignPrice + lenPrices[len - MATCH_LEN_MIN] + distSlotPrices[((len - MATCH_LEN_MIN) << 6) + distSlot];
+					const idx = optCur + len;
+					if (lastPrice < optPrice[idx]) {
+						optPrice[idx] = lastPrice;
+						optPrev[idx] = optCur;
+						backPrev[idx] = back;
+					}
+				} while (++len <= shortEnd);
 			}
 
-			if (len !== matchLens[match]) {
-				continue;
-			}
-
-			// Try match + literal + rep0. First get the length of the rep0.
-			let len2Limit = avail - len - 1;
-			if (len2Limit >= MATCH_LEN_MIN) {
-				if (len2Limit > this.niceLen) {
-					len2Limit = this.niceLen;
+			if (matchLen < 5) {
+				let len2Limit = avail - matchLen - 1;
+				if (len2Limit >= MATCH_LEN_MIN) {
+					if (len2Limit > this.niceLen) len2Limit = this.niceLen;
+					const off2 = readPos + matchLen + 1;
+					const delta = dist + 1;
+					if (buf[off2] === buf[off2 - delta] && buf[off2 + 1] === buf[off2 + 1 - delta]) {
+						this.priceLitRep0(pos, optCur, stateAfterMatch(optState), back, matchLen, delta, len2Limit, lastPrice);
+					}
 				}
 
-				const len2 = lz.getMatchLen(len + 1, dist, len2Limit);
-				if (len2 >= MATCH_LEN_MIN) {
-					this.nextState = opts.state[optCur];
-					this.nextState = stateAfterMatch(this.nextState);
+				if (++match === count) {
+					return;
+				}
+			}
+		}
 
-					// Literal
-					const curByte = lz.getByteAt(len, 0);
-					const matchByte = lz.getByte(0); // lz.getByteAt(len, len)
-					const prevByte = lz.getByteAt(len, 1);
-					let price = matchAndLenPrice
-						+ this.literalEncoder.getPrice(curByte, matchByte, prevByte, pos + len, this.nextState);
-					this.nextState = stateAfterLiteral(this.nextState);
+		// Lengths 5+ all share distance state 3, so distPrice is constant per match.
+		while (true) {
+			const matchLen = matchLens[match];
+			const dist = matchDists[match];
+			const back = dist + REPS;
 
-					// Rep0
-					const nextPosState = (pos + len + 1) & this.posMask;
-					price += this.getLongRepAndLenPrice(0, len2, this.nextState, nextPosState);
+			let distPrice: number;
+			if (dist < FULL_DISTANCES) {
+				distPrice = fullDistPrices[3 * FULL_DISTANCES + dist];
+			} else {
+				const distSlot = getDistSlot(dist);
+				distPrice = distSlotPrices[3 * DIST_SLOTS + distSlot] + alignPrices[dist & ALIGN_MASK];
+			}
 
-					const i = optCur + len + 1 + len2;
-					while (this.optEnd < i) {
-						opts.reset(++this.optEnd);
-					}
+			const basePrice = normalMatchPrice + distPrice;
 
-					if (price < optPrice[i]) {
-						opts.set3(i, price, optCur, dist + REPS, len, 0);
-					}
+			do {
+				const price = basePrice + lenPrices[len - MATCH_LEN_MIN];
+				const idx = optCur + len;
+				if (price < optPrice[idx]) {
+					optPrice[idx] = price;
+					optPrev[idx] = optCur;
+					backPrev[idx] = back;
+				}
+			} while (++len <= matchLen);
+
+			let len2Limit = avail - matchLen - 1;
+			if (len2Limit >= MATCH_LEN_MIN) {
+				if (len2Limit > this.niceLen) len2Limit = this.niceLen;
+				const off2 = readPos + matchLen + 1;
+				const delta = dist + 1;
+				if (buf[off2] === buf[off2 - delta] && buf[off2 + 1] === buf[off2 + 1 - delta]) {
+					this.priceLitRep0(pos, optCur, stateAfterMatch(optState), back, matchLen, delta, len2Limit, basePrice + lenPrices[matchLen - MATCH_LEN_MIN]);
 				}
 			}
 
 			if (++match === count) {
 				break;
 			}
-
-			dist = matchDists[match];
-			longMatchDistPrice = this.getDistPrice(DIST_STATES - 1, dist);
 		}
 	}
 }

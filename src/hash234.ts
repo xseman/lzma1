@@ -9,16 +9,16 @@
 import { CRC32_TABLE } from "./crc32.js";
 import { normalizePositions } from "./lz-encoder.js";
 
-const HASH_2_SIZE = 1 << 10;
-const HASH_2_MASK = HASH_2_SIZE - 1;
-const HASH_3_SIZE = 1 << 16;
-const HASH_3_MASK = HASH_3_SIZE - 1;
+export const HASH_2_SIZE = 1 << 10;
+export const HASH_2_MASK = HASH_2_SIZE - 1;
+export const HASH_3_SIZE = 1 << 16;
+export const HASH_3_MASK = HASH_3_SIZE - 1;
 
 // An int32 copy saves converting the exported table's unsigned numbers on
 // every read; measured faster in fast mode.
-const CRC32_TABLE_INT32 = Int32Array.from(CRC32_TABLE);
+export const CRC32_TABLE_INT32 = Int32Array.from(CRC32_TABLE);
 
-function getHash4Size(dictSize: number): number {
+export function getHash4Size(dictSize: number): number {
 	let h = dictSize - 1;
 	h |= h >>> 1;
 	h |= h >>> 2;
@@ -35,10 +35,10 @@ function getHash4Size(dictSize: number): number {
 }
 
 export class Hash234 {
-	private readonly hash4Mask: number;
-	private readonly hash2Table = new Int32Array(HASH_2_SIZE);
-	private readonly hash3Table = new Int32Array(HASH_3_SIZE);
-	private readonly hash4Table: Int32Array;
+	readonly hash4Mask: number;
+	readonly hash2Table = new Int32Array(HASH_2_SIZE);
+	readonly hash3Table = new Int32Array(HASH_3_SIZE);
+	readonly hash4Table: Int32Array;
 
 	private hash2Value = 0;
 	private hash3Value = 0;
