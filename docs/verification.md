@@ -82,7 +82,9 @@ translation:
   on unsigned-in-number values, which "Range decoder values as int32" replaces.
   `(code - range) >>> 31` wraps through ToUint32
   to the same 32-bit pattern as Java's int subtraction, including the
-  `code = 2^32-1, range = 2^31-1` corner, where both take the same branch.
+  `code = 2^32-1, range = 2^31-1` corner, where both take the same branch. Since
+  "Runs of literals and whole matches decoded in place", the four decoding methods
+  are in `range-coder_test.ts`.
   Chunked input via `setInput` with a throwing `readByte` replaces the input
   stream, whose read past the end throws `EOFException`. `init` makes two header
   checks, including a `code == range` check the Java decoder does not make; the
@@ -93,8 +95,8 @@ translation:
   arrays (`isMatch[12][16]`, per-tree `Uint16Array`s, the ten `distSpecial`
   trees of 2 to 32 leaves) and the `State` class with the Java code's
   transitions, which only the encoder uses since "Coder state of the decoder as a
-  number". Nested `LiteralCoder.LiteralSubcoder`, since removed, and `LengthCoder`
-  become top-level abstract classes; subclasses receive the outer coder or the range
+  number". Nested `LiteralCoder` and `LiteralSubcoder`, since removed, and
+  `LengthCoder` become top-level abstract classes; subclasses receive the outer coder or the range
   coder as an explicit parameter. `probsSize` is an exported function with the
   flat-layout value (1846 plus the literal tables), because the API code uses it
   as the key of its probability-reuse pool, which the translated decoder leaves
@@ -110,8 +112,8 @@ translation:
   `MatchLength.getLen` is the module function `getMatchLen` with the same
   byte-loop semantics, without the Java code's word-at-a-time `src9` variant;
   `getByte(forward, backward)` is not ported, because the encoders read `buf`
-  directly; the two `getMatchLen` overloads are a merged
-  `getMatchLen(forward, dist, lenLimit)`; a known input size caps the
+  directly, and neither are the two `getMatchLen` methods, because they call the
+  module functions; a known input size caps the
   buffer (bound in the hazard checklist); `reset()` is added for pooled reuse;
   `setFlushing`, `copyUncompressed`, `setPresetDict` and `verifyMatches` are
   dropped with the streaming/LZMA2 scope; asserts are dropped.
@@ -134,7 +136,8 @@ translation:
   `Integer.numberOfLeadingZeros`. `LiteralSubencoder` is gone since "Range
   encoder in int32 with immediate carries". The end-marker distance stays `-1`, and
   `(2 | (distSlot & 1)) << footerBits` wraps to the same int32 negative base as
-  Java, so `distReduced` matches bit for bit.
+  Java, so `distReduced` matches bit for bit. `getSubcoderIndex` is written out
+  where it is used.
   `encodeForLZMA1`/`encodeLZMA1EndMarker` are `encode`/`encodeEndMarker` for the
   API code's callers; `restart(rc)` is added for the pool; the LZMA2 entry
   points, `getPendingSize`, the `uncompressedSize` accounting and
@@ -801,14 +804,15 @@ without a limit fails the same way under a limit nothing reaches.
     `resetDictionary` comes with `needProps`, so before the next LZMA symbol a
     chunk with properties has to come, and `decodeProps` creates a new
     `LzmaDecoder` whose reps start at 0; uncompressed chunks in between never
-    call `getByte`. `putByte`, `repeat`, `copyUncompressed` and
+    call `getByte`. `repeat`, `copyUncompressed` and
     `decodeLiterals`, which reads and writes the buffer itself, grow or flush it
     when `pos` reaches its end, before the next write.
   - _Range coder streams_ (no Java counterpart): the encoder calls
-    `ensureCapacity` before it writes, for as many bytes as the call can write; the decoder's `readByte`, and
-    the same check before each byte `lzma-decoder.ts` reads in place, throws an
+    `ensureCapacity` before it writes, for as many bytes as the call can write; the decoder's `readByte` throws an
     explicit truncation error when the input is exhausted instead of indexing
-    past it.
+    past it. `decodeLiterals` and `decodeMatch` read a missing byte as 0, and
+    that error follows before the result is used (see "Runs of literals and whole matches decoded
+    in place").
   - _LZMA2 buffers_ (`lzma2-decoder.ts`). The chunk header goes into a 6-byte
     array at `headerPos`, below the header's size of at most 6 by the copy
     limits. An LZMA chunk's data goes into `inBuf` at `inPos`, with each copy
@@ -816,7 +820,7 @@ without a limit fails the same way under a limit nothing reaches.
     below `inBuf.length`; the range decoder reads at most 49 bytes past the
     data (lzma2-decoder.ts entry), inside the 64 spare bytes.
     `copyUncompressed` copies at most `buf.length - pos` bytes per step and
-    calls `onBufferEnd` when `pos` reaches the end, as `putByte` does.
+    calls `onBufferEnd` when `pos` reaches the end, as `repeat` does.
   - _Bit-tree and table indices from decoded data:_ tree walks stay inside their
     tree by construction (each level doubles the index, up to the tree's size),
     a decoded `distSlot` is below 64 and selects `distSpecial[distSlot - 4]`
@@ -1384,14 +1388,16 @@ a match. Both copy `range`, `code` and `pos` to local variables, decode every bi
 in place and write the fields back at the end; `decodeLiterals` does the same
 with the dictionary position. They replace `LiteralDecoder`, `LiteralSubdecoder`,
 `LengthDecoder`, `decodeRepMatch` and the old `decodeMatch`. The state machine is
-written out as well (next entry). The tree methods, `decodeBit` and
-`decodeDirectBits` of `RangeDecoder` stay as the reference for the code in place,
-and `range-coder_test.ts` tests them.
+written out as well (next entry). The check for the end of the input moves from
+each byte to the end of `decodeLiterals` and, for `decodeMatch`, to `decode`. The tree methods, `decodeBit` and
+`decodeDirectBits` of `RangeDecoder` and `LzDecoder.putByte` have no callers left
+and are removed. `range-coder_test.ts` keeps the `RangeDecoder` methods, to test
+the range encoder.
 
 Argument:
 
-- _The bit step._ Each copy is `decodeBit` with its `normalize` and `readByte`:
-  the same comparison, the same updates of `range`, `code` and the probability,
+- _The bit step._ While input is left, each copy is `decodeBit` with its
+  `normalize` and `readByte`: the same comparison, the same updates of `range`, `code` and the probability,
   and a byte read exactly when `range` is below 2^24. The probability is loaded
   before the byte is read, which can't matter, because reading a byte writes no
   probability. The loop for the direct bits is `decodeDirectBits`.
@@ -1401,7 +1407,7 @@ Argument:
   so `lzPos < stopAt - outBase` is the first check, exact because both numbers
   are integers of at most 2^53 or infinite. The third bound, `buf.length`, only
   ends the call; `decode` checks its conditions and calls it again. `lzPos` is
-  below `buf.length` at every call, because `putByte`, `repeat`,
+  below `buf.length` at every call, because `repeat`,
   `copyUncompressed` and `decodeLiterals` all call `onBufferEnd` when they reach
   the end, and the buffer is never empty: `AloneDecoder.start` and the option
   checks keep the dictionary size at 1 or more. So every call decodes at least
@@ -1439,13 +1445,26 @@ Argument:
 - _When the sink is called._ `decodeLiterals` calls `onBufferEnd` right after the
   literal that fills the buffer, before it decodes another bit, as `putByte` did.
   So the sink gets the same chunks, at the same points relative to every error.
-- _Errors._ Running out of input throws the same error at the same byte, and the
-  checks after a match are unchanged. What differs is the state left behind by a
-  throw: the fields of the range decoder and the dictionary keep the values from
-  the start of the method, and if the sink throws, `outPos` already counts the
-  literal. Nothing reads that state. An error leaves `AloneDecoder.decode` or
-  `Lzma2Decoder.decode` without another flush, the one-shot functions drop the
-  decoder, and a `TransformStream` whose transformer has thrown calls it no more.
+- _Truncated input._ The old code threw at the first byte it needed past the end
+  of the input. The new code reads that byte as 0, because `x | undefined` is `x`,
+  and `pos` passes `input.length`. It never decreases, so the check after the
+  symbols throws the same error exactly when the old code would have thrown. Until
+  then, the code only decodes a different input, one with zeros after its end, so
+  the bounds argued for corrupt input hold. It also ends: a match has a bounded
+  number of bits, and `decodeLiterals` starts no symbol once `pos` is past
+  `input.length`. If no byte is missing, `pos <= input.length` always holds, so
+  the added loop limit changes nothing. The error comes before `onBufferEnd`, the
+  end marker check and `repeat`, so nothing decoded from missing bytes reaches the
+  sink or causes another error first.
+- _Errors._ The checks after a match are unchanged. What differs is the state left
+  behind by a throw. In `decodeLiterals`, the fields of the range decoder and the
+  dictionary keep the values from the start of the method. A truncated symbol has
+  updated more probabilities, and also free bytes of the dictionary buffer, or
+  the reps, the coder state and the range decoder's fields. If the sink throws,
+  `outPos` already counts the literal. Nothing reads that state. An error
+  leaves `AloneDecoder.decode` or `Lzma2Decoder.decode` without another flush, the
+  one-shot functions drop the decoder, and a `TransformStream` whose transformer
+  has thrown calls it no more.
 
 ### Coder state of the decoder as a number
 
@@ -1631,8 +1650,7 @@ Change, in `range-encoder.ts` and `lzma-encoder.ts`:
 1. `bitPrices` is exported as `BIT_PRICES`, and the price helpers index it
    directly: `prob >>> 4` for a 0 bit, `128 | (prob >>> 4)` for a 1 bit.
 2. `distSlotPrices` and `fullDistPrices` are flat arrays with rows of 64 and 128
-   entries, one row per distance state. `getDistPrice` computes the slot in
-   place.
+   entries, one row per distance state.
 3. `getBitTreePrices` fills the tables of slot and length prices. It computes the
    price of each node once, instead of once per symbol below it.
 4. `LiteralEncoder.getPrice` contains the two loops of `LiteralSubencoder`,
@@ -1647,8 +1665,6 @@ Argument:
   overlap. The copy of the initial prices now covers whole rows. The entries from
   `distSlotPricesSize` on are never read, because every distance is below
   `dictSize`.
-- _The slot in place._ That branch runs for distances from 128, where
-  `getDistSlot` takes its general formula.
 - _Tree prices._ A symbol's price is the sum over the nodes on its path. All sums
   are integers below 2^30, so the order of addition doesn't matter. A node's
   price is its parent's plus one bit. `lastLeaf >>> (bits - depth)` is the last

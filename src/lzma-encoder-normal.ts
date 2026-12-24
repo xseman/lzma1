@@ -29,6 +29,7 @@ import {
 	stateAfterShortRep,
 } from "./lzma-coder.js";
 import {
+	getDistSlot,
 	LzmaEncoder,
 	type LzmaEncoderConfig,
 } from "./lzma-encoder.js";
@@ -78,11 +79,6 @@ class Optimums {
 		this.backPrev = new Int32Array(size);
 		this.optPrev2 = new Int32Array(size);
 		this.backPrev2 = new Int32Array(size);
-	}
-
-	/** Resets the price. */
-	reset(i: number): void {
-		this.price[i] = INFINITY_PRICE;
 	}
 
 	/** Sets to indicate one LZMA symbol (literal, rep, or match). */
@@ -798,8 +794,7 @@ export class LzmaEncoderNormal extends LzmaEncoder {
 					}
 				} while (++len <= shortEnd);
 			} else {
-				const slotBit = 31 - Math.clz32(dist);
-				const distSlot = (slotBit << 1) + ((dist >>> (slotBit - 1)) & 1);
+				const distSlot = getDistSlot(dist);
 				const baseAlignPrice = normalMatchPrice + alignPrices[dist & ALIGN_MASK];
 				do {
 					lastPrice = baseAlignPrice + lenPrices[len - MATCH_LEN_MIN] + distSlotPrices[((len - MATCH_LEN_MIN) << 6) + distSlot];
@@ -839,8 +834,7 @@ export class LzmaEncoderNormal extends LzmaEncoder {
 			if (dist < FULL_DISTANCES) {
 				distPrice = fullDistPrices[3 * FULL_DISTANCES + dist];
 			} else {
-				const slotBit = 31 - Math.clz32(dist);
-				const distSlot = (slotBit << 1) + ((dist >>> (slotBit - 1)) & 1);
+				const distSlot = getDistSlot(dist);
 				distPrice = distSlotPrices[3 * DIST_SLOTS + distSlot] + alignPrices[dist & ALIGN_MASK];
 			}
 

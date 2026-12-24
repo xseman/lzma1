@@ -515,10 +515,10 @@ describe("LZ dictionary for LZMA2", () => {
 
 	test("resetDictionary passes pending bytes to the sink and forgets the history", () => {
 		const { lz, output } = create(4096);
-		for (const b of [1, 2, 3]) lz.putByte(b);
+		copyUncompressed(lz, new Uint8Array([1, 2, 3]), 0, 3);
 
 		resetDictionary(lz);
-		lz.putByte(4);
+		copyUncompressed(lz, new Uint8Array([4]), 0, 1);
 
 		expect(lz.getByte(1)).toBe(0);
 		expect(() => lz.repeat(1, 1)).toThrow("Corrupted input");
@@ -527,7 +527,7 @@ describe("LZ dictionary for LZMA2", () => {
 
 	test("resetDictionary after a wrap-around reads a 0x00 before the first byte", () => {
 		const { lz, output } = create(4096);
-		for (let i = 0; i < 5000; i++) lz.putByte(0xAA);
+		copyUncompressed(lz, new Uint8Array(5000).fill(0xAA), 0, 5000);
 
 		resetDictionary(lz);
 

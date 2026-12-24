@@ -48,14 +48,6 @@ export class LzDecoder {
 		return this.buf[offset];
 	}
 
-	putByte(byte: number): void {
-		this.buf[this.pos++] = byte;
-
-		if (this.pos === this.buf.length) {
-			this.onBufferEnd();
-		}
-	}
-
 	/** Copies `len` bytes starting `dist + 1` positions back. */
 	repeat(dist: number, len: number): void {
 		const history = this.wrapped ? this.buf.length : this.pos;

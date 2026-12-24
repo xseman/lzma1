@@ -32,10 +32,10 @@
  * Performance adaptations, argued in `docs/verification.md`: a run of
  * literals and a whole match are one method each, which hold the range
  * decoder's fields in local variables and decode every bit in place, as
- * `RangeDecoder.decodeBit` does. Engines optimize two methods of this size
- * quickly; one loop over whole symbols ran up to 1.2 times faster once
- * optimized, but made the first call on Node slower than separate methods
- * had been.
+ * the Java code's `RangeDecoder.decodeBit` does. Engines optimize two
+ * methods of this size quickly; one loop over whole symbols ran up to 1.2
+ * times faster once optimized, but made the first call on Node slower than
+ * separate methods had been.
  *
  * A bit is decoded with a branch where its value is often predictable, and
  * without one in the literal and distance trees, whose bits are close to
@@ -43,6 +43,10 @@
  * selects with `mask`, which is -1 for a 1 bit and 0 for a 0 bit, and
  * `decodeMatch` with `zero`, which is -1 for a 0 bit and 0 for a 1 bit. Each
  * method was measured to be fastest with its own form.
+ *
+ * Neither method checks for the end of the input before reading a byte: a
+ * missing byte counts as 0, and `pos` past `input.length` throws before
+ * anything decoded from it is used.
  *
  * Both methods write out `isLiteralState` and the `stateAfter*` functions of
  * `lzma-coder.ts`: calling them made decoding up to 6% slower on Node, and
@@ -159,6 +163,9 @@ export class LzmaDecoder extends LzmaCoder {
 			}
 
 			const len = this.decodeMatch(this.outPos & this.posMask);
+			if (rc.pos > rc.input.length) {
+				throw new Error("Truncated input");
+			}
 
 			if (this.endMarkerDetected()) {
 				endMarker = true;
@@ -208,16 +215,14 @@ export class LzmaDecoder extends LzmaCoder {
 		const outBase = this.outPos - lzPos;
 		const posOffset = outBase & 0xF;
 		const stopPos = Math.min(buf.length, stopAt - outBase);
+		const stopInput = Math.min(inLimit, input.length);
 		let isMatch = false;
 
-		while (lzPos < stopPos && pos <= inLimit) {
+		while (lzPos < stopPos && pos <= stopInput) {
 			const outPos = lzPos + posOffset;
 			index = IS_MATCH + (state << 4) + (outPos & posMask);
 			prob = probs[index];
 			if (range >>> 24 === 0) {
-				if (pos >= input.length) {
-					throw new Error("Truncated input");
-				}
 				code = (code << 8) | input[pos++];
 				range <<= 8;
 			}
@@ -247,9 +252,6 @@ export class LzmaDecoder extends LzmaCoder {
 					index = literal + 0x100 + matchBit + symbol;
 					prob = probs[index];
 					if (range >>> 24 === 0) {
-						if (pos >= input.length) {
-							throw new Error("Truncated input");
-						}
 						code = (code << 8) | input[pos++];
 						range <<= 8;
 					}
@@ -274,9 +276,6 @@ export class LzmaDecoder extends LzmaCoder {
 				index = literal + symbol;
 				prob = probs[index];
 				if (range >>> 24 === 0) {
-					if (pos >= input.length) {
-						throw new Error("Truncated input");
-					}
 					code = (code << 8) | input[pos++];
 					range <<= 8;
 				}
@@ -299,6 +298,10 @@ export class LzmaDecoder extends LzmaCoder {
 			} else {
 				state -= 6;
 			}
+		}
+
+		if (pos > input.length) {
+			throw new Error("Truncated input");
 		}
 
 		this.state = state;
@@ -341,9 +344,6 @@ export class LzmaDecoder extends LzmaCoder {
 			index = IS_REP + repCount * STATES + state;
 			prob = probs[index];
 			if (range >>> 24 === 0) {
-				if (pos >= input.length) {
-					throw new Error("Truncated input");
-				}
 				code = (code << 8) | input[pos++];
 				range <<= 8;
 			}
@@ -372,9 +372,6 @@ export class LzmaDecoder extends LzmaCoder {
 			index = IS_REP0_LONG + (state << 4) + posState;
 			prob = probs[index];
 			if (range >>> 24 === 0) {
-				if (pos >= input.length) {
-					throw new Error("Truncated input");
-				}
 				code = (code << 8) | input[pos++];
 				range <<= 8;
 			}
@@ -411,9 +408,6 @@ export class LzmaDecoder extends LzmaCoder {
 			index = lenCoder + LEN_CHOICE + lenTree;
 			prob = probs[index];
 			if (range >>> 24 === 0) {
-				if (pos >= input.length) {
-					throw new Error("Truncated input");
-				}
 				code = (code << 8) | input[pos++];
 				range <<= 8;
 			}
@@ -443,9 +437,6 @@ export class LzmaDecoder extends LzmaCoder {
 			index = tree + symbol;
 			prob = probs[index];
 			if (range >>> 24 === 0) {
-				if (pos >= input.length) {
-					throw new Error("Truncated input");
-				}
 				code = (code << 8) | input[pos++];
 				range <<= 8;
 			}
@@ -472,9 +463,6 @@ export class LzmaDecoder extends LzmaCoder {
 				index = tree + symbol;
 				prob = probs[index];
 				if (range >>> 24 === 0) {
-					if (pos >= input.length) {
-						throw new Error("Truncated input");
-					}
 					code = (code << 8) | input[pos++];
 					range <<= 8;
 				}
@@ -502,9 +490,6 @@ export class LzmaDecoder extends LzmaCoder {
 					limit -= ALIGN_BITS;
 					do {
 						if (range >>> 24 === 0) {
-							if (pos >= input.length) {
-								throw new Error("Truncated input");
-							}
 							code = (code << 8) | input[pos++];
 							range <<= 8;
 						}
@@ -526,9 +511,6 @@ export class LzmaDecoder extends LzmaCoder {
 					index = tree + symbol;
 					prob = probs[index];
 					if (range >>> 24 === 0) {
-						if (pos >= input.length) {
-							throw new Error("Truncated input");
-						}
 						code = (code << 8) | input[pos++];
 						range <<= 8;
 					}

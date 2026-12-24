@@ -6,8 +6,11 @@ import {
 
 import {
 	BIT_MODEL_TOTAL,
+	BIT_MODEL_TOTAL_BITS,
 	initProbs,
+	MOVE_BITS,
 	PROB_INIT,
+	type Probs,
 } from "./range-coder.js";
 import { RangeDecoder } from "./range-decoder.js";
 import {
@@ -35,8 +38,73 @@ function encode(fn: (rc: RangeEncoder) => void): Uint8Array {
 	return rc.finish();
 }
 
-function decoder(bytes: Uint8Array): RangeDecoder {
-	const rc = new RangeDecoder();
+/** The bit decoding of XZ for Java's `RangeDecoder`, which `LzmaDecoder` does in place. */
+class BitDecoder extends RangeDecoder {
+	decodeBit(probs: Probs, index: number): number {
+		this.normalize();
+
+		const prob = probs[index];
+		const bound = Math.imul(this.range >>> BIT_MODEL_TOTAL_BITS, prob);
+		let bit: number;
+
+		if (this.code >>> 0 < bound >>> 0) {
+			this.range = bound;
+			probs[index] = prob + ((BIT_MODEL_TOTAL - prob) >>> MOVE_BITS);
+			bit = 0;
+		} else {
+			this.range = (this.range - bound) | 0;
+			this.code = (this.code - bound) | 0;
+			probs[index] = prob - (prob >>> MOVE_BITS);
+			bit = 1;
+		}
+
+		return bit;
+	}
+
+	decodeBitTree(probs: Probs, offset: number, bits: number): number {
+		let symbol = 1;
+
+		do {
+			symbol = (symbol << 1) | this.decodeBit(probs, offset + symbol);
+		} while (symbol < 1 << bits);
+
+		return symbol - (1 << bits);
+	}
+
+	decodeReverseBitTree(probs: Probs, offset: number, bits: number): number {
+		let symbol = 1;
+		let i = 0;
+		let result = 0;
+
+		do {
+			const bit = this.decodeBit(probs, offset + symbol);
+			symbol = (symbol << 1) | bit;
+			result |= bit << i++;
+		} while (symbol < 1 << bits);
+
+		return result;
+	}
+
+	decodeDirectBits(count: number): number {
+		let result = 0;
+
+		do {
+			this.normalize();
+
+			this.range >>>= 1;
+			// 1 when code < range as 32-bit values (the subtraction wraps
+			// to the same bit pattern as Java's int arithmetic).
+			const t = (this.code - this.range) >>> 31;
+			this.code = (this.code - (this.range & (t - 1))) | 0;
+			result = (result << 1) | (1 - t);
+		} while (--count !== 0);
+
+		return result;
+	}
+}
+
+function decoder(bytes: Uint8Array): BitDecoder {
+	const rc = new BitDecoder();
 	rc.init(bytes, 0);
 	return rc;
 }
