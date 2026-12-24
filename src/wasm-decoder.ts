@@ -54,7 +54,8 @@ let reusableLarge: WeakRef<DecoderExports> | undefined;
  * Decompresses `.lzma` data, or raw LZMA1 data when `header` is given.
  * Returns `undefined` if the TypeScript decoder has to do it: the data is
  * very small or large, WebAssembly is blocked or out of memory, or decoding
- * failed and that decoder has to throw the error.
+ * failed and that decoder has to throw the error. Only an invalid header throws
+ * here, as it does there.
  */
 export function decompressWithWasm(data: Uint8Array, tolerateEarlyEndMarker: boolean, header: LzmaHeader | undefined, maxOutputLength: number): Uint8Array | undefined {
 	if (unavailable || data.length < MIN_INPUT_SIZE || data.length > MAX_SIZE) {
@@ -91,6 +92,7 @@ function decode(module: WebAssembly.Module, data: Uint8Array, header: LzmaHeader
 	// Don't trust the declared size for the initial allocation.
 	const guess = isKnownSize ? uncompressedSize : Math.min(data.length * 4, maxOutputLength);
 	let capacity = Math.min(guess, MAX_FIRST_OUTPUT) + OUTPUT_MARGIN;
+	const maxCapacity = Math.min(isKnownSize ? uncompressedSize : maxOutputLength, MAX_SIZE) + OUTPUT_MARGIN;
 
 	// Small inputs don't use the large decoder: each use delays its collection.
 	const tablesSize = 2 * probsSize(lc, lp) + PAGE_SIZE;
@@ -110,8 +112,8 @@ function decode(module: WebAssembly.Module, data: Uint8Array, header: LzmaHeader
 		status = exports.decode(output + capacity);
 	}
 
-	while (status === OUTPUT_FULL && capacity < MAX_SIZE && exports.getOutputSize() <= maxOutputLength) {
-		capacity *= 2;
+	while (status === OUTPUT_FULL && capacity < maxCapacity) {
+		capacity = Math.min(capacity * 2, maxCapacity);
 		if (isLarge || output + capacity <= KEEP_MAX_BYTES) {
 			reserve(exports, output + capacity);
 		} else {

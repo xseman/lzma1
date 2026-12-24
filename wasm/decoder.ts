@@ -49,16 +49,12 @@ let lc: i32, literalPosMask: i32, posMask: i32, state: i32;
 let rep0: u32, rep1: u32, rep2: u32, rep3: u32;
 let isKnownSize: bool, allowsEarlyEnd: bool;
 
-// @ts-ignore: decorator
-
 function normalize(): void {
 	if (range < 0x1000000) {
 		range <<= 8;
 		code = (code << 8) | <u32> load<u8>(inPos++);
 	}
 }
-
-// @ts-ignore: decorator
 
 function decodeBit(index: i32): bool {
 	const p = PROBS + ((<usize> index) << 1), prob: u32 = load<u16>(p);
@@ -234,7 +230,8 @@ function decodeMatch(): u32 {
 		do {
 			normalize();
 			range >>>= 1;
-			const mask: u32 = 0 - <u32> (code >= range);
+			// Not `code >= range`: corrupted data can bring `code` far above `range`.
+			const mask: u32 = ((code - range) >>> 31) - 1;
 			code -= range & mask;
 			direct = (direct << 1) - mask;
 		} while (--bits != 0);
@@ -245,7 +242,7 @@ function decodeMatch(): u32 {
 }
 
 /**
- * Copies a match 8 bytes at a time, up to 7 bytes too many. At a distance below
+ * Copies a match 8 bytes at a time, up to 10 bytes too many. At a distance below
  * 8, only that many bytes of a copy are right, but then the distance doubles.
  */
 function repeat(len: u32): void {

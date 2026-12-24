@@ -1,6 +1,7 @@
 import {
 	describe,
 	expect,
+	spyOn,
 	test,
 } from "bun:test";
 import { spawnSync } from "node:child_process";
@@ -76,6 +77,35 @@ describe("decompressWithWasm()", () => {
 		expect(decompressWithWasm(data, false, undefined, 2999)).toBeUndefined();
 		expect(decompressWithWasm(unknown, false, undefined, 2999)).toBeUndefined();
 		expect(decompressWithWasm(unknown, false, undefined, 3000)).toEqual(input);
+	});
+
+	test("rejects a stream whose code leaves the range in the direct bits", () => {
+		// An unsigned comparison there reads an end marker, and accepts it.
+		const data = new Uint8Array(1037);
+		data.set(Buffer.from(
+			"AAAQAAD//////////wAg4PRXPWOWKJHncHfg5/J2MPOKVmK+O8ekWxsHEdoJ+ay/7L8tKLcdkH/ILlzE+E79xIeBb57Zz6hQboxU"
+				+ "jhWCGRa4EXWR18Jk/03L6AQc2WTUs8+hlMHllZr4zvkc6nEBdzIiVxOtsD1evrrJugMJdW+Q5PDOIjCtAMDCnW5v+6yhzFUPVUzb"
+				+ "q7GqtbJ/GqFciEjlWvqrS3Mqhdz43fWTQU/EiAaHcApFKb2oecgLb9eQI6Ggp4twXzlZtwPwkZDiB3bLZedudazFnVHSdbhFGcMc"
+				+ "s0GX6nvGtPqyJCXDZewD597PLfZI6MOYnQmddYrniwtKITCSDUzpYzD//x7//QIgCg==",
+			"base64",
+		));
+
+		expect(() => decodeInTypeScript(data)).toThrow("match distance is too large");
+		expect(decompressWithWasm(data, false, undefined, Infinity)).toBeUndefined();
+	});
+
+	test("takes no more memory than the output limit needs", () => {
+		const input = new Uint8Array(20 << 20);
+		input.set(noise(4000));
+		const data = withUnknownSize(compressData(input, { level: 1, endMarker: true }));
+		const grow = spyOn(WebAssembly.Memory.prototype, "grow");
+
+		const output = decompressWithWasm(data, false, undefined, input.length);
+		const pages = grow.mock.calls.reduce((sum, [count]) => sum + count, 0);
+		grow.mockRestore();
+
+		expect(output?.length).toBe(input.length);
+		expect(pages << 16).toBeLessThan(input.length + (5 << 20));
 	});
 
 	test("reuses a decoder that is too large to keep", () => {

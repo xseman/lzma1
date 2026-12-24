@@ -1827,15 +1827,18 @@ and any failure use the TypeScript decoder.
 
 Argument:
 
-- _Errors._ The WebAssembly decoder never reports one. If it can't finish a
-  stream within the limits, the TypeScript decoder decodes the whole input again
+- _Errors._ An invalid header throws from the same `decodeHeader` as in
+  `AloneDecoder`. The WebAssembly decoder itself reports no error. If it can't
+  finish a stream within the limits, the TypeScript decoder decodes the whole input again
   and throws. So it is enough that the WebAssembly decoder accepts only what the
   TypeScript decoder accepts, with the same output.
 - _Truncated input._ `inPos` never decreases, and a stream is accepted only with
   `inPos <= inEnd`. So no accepted stream used a byte past the input. The bytes
   read there are in the same memory, because the output block follows the input
-  and is longer than one run of the loops can read: `decode` and `decodeLiterals`
-  check `inPos` before each symbol, which reads less than `INPUT_MARGIN` bytes.
+  and has `OUTPUT_MARGIN` = 512 bytes more than the output. `decode` and
+  `decodeLiterals` check `inPos` before each symbol, except for a match after a
+  literal run and for the end marker. So at most two symbols are read past
+  `inEnd`, with at most one byte for each of their fewer than 100 bits.
 - _End of the stream._ `decode` makes the checks of `AloneDecoder.decode`. At the
   declared size, the code is 0 after normalizing, or one end marker follows and
   then the code is 0. An end marker is accepted earlier only for an unknown size or
@@ -1851,11 +1854,21 @@ Argument:
   the memory grows, and in another instance after `save()`, a copy and
   `restore()`.
 - _Output bounds._ A symbol starts at least 280 bytes before the end of the output
-  block, and writes at most 273 bytes and 7 more.
+  block. A match of `len` bytes writes at most `max(11, len + 7)` bytes, so at most
+  280.
+- _Output limit._ The block grows to at most the smallest limit and 512 bytes.
+  `decode` pauses there only at an output of the limit and 232 bytes or more, so
+  no output within the limit is given up.
 - _Overlapping copies._ In `repeat`, a copy of 8 bytes at a distance `d < 8`
   writes `d` right bytes. The next one starts `d` further at twice the distance,
   so it has the same source, which now repeats for `2 * d` bytes. From distance 8
   on, a copy doesn't overlap its source.
+- _Direct bits._ `decodeMatch` computes the mask from the sign of `code - range`, as
+  `RangeDecoder.decodeDirectBits` does. `code >= range` is the same only while
+  `code - range < 2^31`. `code < range` holds before the first direct bit. Halving
+  an odd range `2n + 1` drops its top value, which no encoder produces. A damaged
+  stream can have `code = 2n` there, which leaves `code = range = n` after the
+  bit. From then on `code - range` can grow with each input byte, past `2^31`.
 - _Bits without branches._ `clz(range) & 8` is 8 exactly if `range < 2^24`, because
   `range` is at least 2^16, as in the range encoder's entry. The next input byte is
   masked with 0 or 0xFFFFFFFF. For the update of a 1 bit, `(31 - prob) >> 5`
