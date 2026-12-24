@@ -64,6 +64,9 @@ Ported files (`bt4`, `hc4`, `hash234`, `lz-*`, `lzma-coder`, `lzma-decoder`,
 `alone-encoder`) keep the XZ for Java structure, names and parameter lists so
 they can be compared with upstream; don't reshape them only to satisfy the rules
 below. The rules apply to new code; existing code is not churned to match them.
+`lzma-decoder`, `range-decoder`, `range-encoder`, `lzma-encoder` and
+`lzma-encoder-normal` depart from that structure in places for speed;
+`docs/verification.md` describes each departure and argues that it changes nothing.
 
 Every change to the coders comes with a written argument in
 `docs/verification.md`. A change of representation is a behavior-preserving

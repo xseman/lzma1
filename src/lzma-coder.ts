@@ -4,10 +4,11 @@
  * Ported from XZ for Java (0BSD), `src/org/tukaani/xz/lzma/LZMACoder.java`
  * and `State.java`, by Lasse Collin and Igor Pavlov.
  *
- * The nested coder classes of the Java code (`LiteralCoder`, `LengthCoder`)
- * are top-level classes here, because TypeScript has no inner classes;
- * subclasses in the encoder files pass their outer coder explicitly where
- * Java captures it implicitly.
+ * The Java code's nested class `LengthCoder` is a top-level class here,
+ * because TypeScript has no inner classes; its subclass in the encoder
+ * passes the outer coder explicitly where Java captures it implicitly.
+ * `LiteralCoder` is not ported: its subcoder index is written out where it
+ * is used.
  */
 
 import {
@@ -214,22 +215,6 @@ export abstract class LzmaCoder {
 		this.reps[3] = 0;
 
 		initProbs(this.probs);
-	}
-}
-
-export abstract class LiteralCoder {
-	private readonly lc: number;
-	private readonly literalPosMask: number;
-
-	constructor(lc: number, lp: number) {
-		this.lc = lc;
-		this.literalPosMask = (1 << lp) - 1;
-	}
-
-	getSubcoderIndex(prevByte: number, pos: number): number {
-		const low = prevByte >> (8 - this.lc);
-		const high = (pos & this.literalPosMask) << this.lc;
-		return low + high;
 	}
 }
 

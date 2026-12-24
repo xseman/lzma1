@@ -6,9 +6,10 @@ import {
 
 import { BT4 } from "./bt4.js";
 import { HC4 } from "./hc4.js";
-import type {
-	LzEncoder,
-	LzEncoderConfig,
+import {
+	getMatchLen,
+	type LzEncoder,
+	type LzEncoderConfig,
 } from "./lz-encoder.js";
 import { MATCH_LEN_MAX } from "./lzma-coder.js";
 
@@ -68,7 +69,7 @@ describe.each(
 				const dist = matches.dist[i];
 
 				expect(dist).toBeLessThan(config.dictSize);
-				expect(mf.getMatchLen(0, dist, len)).toBe(len);
+				expect(getMatchLen(mf.buf, mf.getPos(), dist + 1, 0, len)).toBe(len);
 				if (i > 0) expect(len).toBeGreaterThan(matches.len[i - 1]);
 			}
 		}
@@ -101,7 +102,7 @@ describe.each(
 			mf.skip(10);
 			const matches = mf.getMatches();
 			for (let i = 0; i < matches.count; i++) {
-				expect(mf.getMatchLen(0, matches.dist[i], matches.len[i])).toBe(matches.len[i]);
+				expect(getMatchLen(mf.buf, mf.getPos(), matches.dist[i] + 1, 0, matches.len[i])).toBe(matches.len[i]);
 			}
 		}
 	});
@@ -140,6 +141,7 @@ describe("HC4 skip()", () => {
 
 			expect(a.count).toBe(b.count);
 			expect(a.dist.slice(0, a.count)).toEqual(b.dist.slice(0, b.count));
+			expect(a.len.slice(0, a.count)).toEqual(b.len.slice(0, b.count));
 		}
 	});
 });

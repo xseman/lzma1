@@ -1197,8 +1197,8 @@
 			"id": "skewed-n-bt4-64",
 			"input": {
 				"builder": "skewed",
-				"size": 2000,
-				"seed": 7413
+				"size": 20000,
+				"seed": 5
 			},
 			"cfg": {
 				"dictSize": 1048576,
@@ -1210,11 +1210,11 @@
 				"lp": 0,
 				"pb": 2
 			},
-			"fittedDictSize": 4096,
-			"inputSha256": "61d8d621224cf09656fbbe75be15cc6c1c178030ad035cb89d638e9e6f251506",
+			"fittedDictSize": 24576,
+			"inputSha256": "31643229f66c6774e0f00ed123325bdd72ee66ac9ef5ea8a8685669e89e86b6f",
 			"fixtureSha256": {
-				"marker": "246ae829af17d07bad500c96544be870d4fb222150990ebe7fbf3f79a76f2bbe",
-				"plain": "2be112a3cfb1e23213e3035189cdfc59039a8ac3b30ac0ab3eb8df004026bb69"
+				"marker": "e7043cdd6abd724a7612ef435b77104c05b901fe49a4d80654462bbc58bc0810",
+				"plain": "9cea14b04b194eceb0d40073216eb9de4683ff07c1e1cc965c9d46c0ebda0595"
 			}
 		},
 		{

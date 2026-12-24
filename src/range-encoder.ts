@@ -165,15 +165,6 @@ export class RangeEncoder {
 		this.buf = new Uint8Array(Math.max(64, initialCapacity));
 	}
 
-	reset(): void {
-		this.size -= this.getPendingSize();
-		this.ensureCapacity(1);
-		this.buf[this.size++] = 0;
-		this.low = 0;
-		this.range = -1;
-		this.carrySize = 0;
-	}
-
 	/** Appends bytes that are not range coded, e.g. a header. */
 	writeBytes(bytes: Uint8Array): void {
 		// They go before the pending bytes, which belong to the range coder.
@@ -267,18 +258,22 @@ export class RangeEncoder {
 		this.range = range;
 	}
 
+	/** Encodes `symbol`, which has `bits` bits, at most 8, from the highest one down. */
 	encodeBitTree(probs: Probs, offset: number, bits: number, symbol: number): void {
 		if (this.size + BITS_MAX > this.buf.length) this.ensureCapacity(BITS_MAX);
 		const buf = this.buf;
 		let size = this.size;
 		let range = this.range;
 		let low = this.low;
-		let index = 1;
+		// The tree index is above bit 7, the bits left to encode are below it.
+		// With a separate index, literals took up to 1.3 times as long on Bun.
+		const end = 0x100 << bits;
+		symbol = (symbol | (1 << bits)) << (8 - bits);
 
 		do {
-			const mask = -((symbol >>> --bits) & 1);
-			const probIndex = offset + index;
-			index = (index << 1) - mask;
+			const mask = -((symbol >>> 7) & 1);
+			const probIndex = offset + (symbol >>> 8);
+			symbol <<= 1;
 			const prob = probs[probIndex];
 			const bound = Math.imul(range >>> BIT_MODEL_TOTAL_BITS, prob);
 			const add = bound & mask;
@@ -293,7 +288,7 @@ export class RangeEncoder {
 			size += shift >>> 3;
 			low <<= shift;
 			range <<= shift;
-		} while (bits !== 0);
+		} while (symbol < end);
 
 		this.size = size;
 		this.range = range;
@@ -352,38 +347,6 @@ export class RangeEncoder {
 			low <<= shift;
 			range <<= shift;
 		} while (count !== 0);
-
-		this.size = size;
-		this.range = range;
-		this.low = low;
-	}
-
-	encodeLiteralNormal(probs: Probs, offset: number, curByte: number): void {
-		if (this.size + BITS_MAX > this.buf.length) this.ensureCapacity(BITS_MAX);
-		const buf = this.buf;
-		let size = this.size;
-		let range = this.range;
-		let low = this.low;
-		let symbol = curByte | 0x100;
-
-		do {
-			const mask = -((symbol >>> 7) & 1);
-			const probIndex = offset + (symbol >>> 8);
-			symbol <<= 1;
-			const prob = probs[probIndex];
-			const bound = Math.imul(range >>> BIT_MODEL_TOTAL_BITS, prob);
-			const add = bound & mask;
-			probs[probIndex] = prob - ((prob + (~mask & BIT_0_OFFSET)) >> MOVE_BITS);
-			range = (bound + ((range - bound - bound) & mask)) | 0;
-			low = (low + add) | 0;
-			if (low >>> 0 < add >>> 0) this.carry(size);
-
-			const shift = Math.clz32(range) & 8;
-			buf[size] = low >>> 24;
-			size += shift >>> 3;
-			low <<= shift;
-			range <<= shift;
-		} while (symbol < 0x10000);
 
 		this.size = size;
 		this.range = range;

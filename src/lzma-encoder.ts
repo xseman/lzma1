@@ -45,7 +45,6 @@ import {
 	LEN_MID,
 	LengthCoder,
 	LITERAL,
-	LiteralCoder,
 	LOW_SYMBOLS,
 	LzmaCoder,
 	MATCH_LEN,
@@ -386,10 +385,7 @@ export abstract class LzmaEncoder extends LzmaCoder {
 
 		// Note that distSlotPrices includes also
 		// the price of direct bits.
-		const i = 31 - Math.clz32(dist);
-		const distSlot = (i << 1) + ((dist >>> (i - 1)) & 1);
-
-		return this.distSlotPrices[(distState << 6) + distSlot]
+		return this.distSlotPrices[(distState << 6) + getDistSlot(dist)]
 			+ this.alignPrices[dist & ALIGN_MASK];
 	}
 
@@ -481,7 +477,7 @@ function newPriceArray(count: number, size: number): Int32Array[] {
 	return Array.from({ length: count }, () => new Int32Array(size));
 }
 
-export class LiteralEncoder extends LiteralCoder {
+export class LiteralEncoder {
 	private readonly encoder: LzmaEncoder;
 	private readonly probs: Probs;
 	private readonly posMask: number;
@@ -490,7 +486,6 @@ export class LiteralEncoder extends LiteralCoder {
 	private readonly litPosMask: number;
 
 	constructor(encoder: LzmaEncoder, lc: number, lp: number) {
-		super(lc, lp);
 		this.encoder = encoder;
 		this.probs = encoder.probs;
 		this.posMask = encoder.posMask;
@@ -504,7 +499,7 @@ export class LiteralEncoder extends LiteralCoder {
 		// no previous byte in the dictionary so the encode function
 		// wouldn't work.
 		const encoder = this.encoder;
-		rc.encodeLiteralNormal(this.probs, LITERAL, encoder.lz.getByte(encoder.readAhead));
+		rc.encodeBitTree(this.probs, LITERAL, 8, encoder.lz.getByte(encoder.readAhead));
 		encoder.state.updateLiteral();
 	}
 
@@ -518,7 +513,7 @@ export class LiteralEncoder extends LiteralCoder {
 		const curByte = lz.getByte(readAhead);
 
 		if (encoder.state.isLiteral()) {
-			rc.encodeLiteralNormal(this.probs, literalOffset, curByte);
+			rc.encodeBitTree(this.probs, literalOffset, 8, curByte);
 		} else {
 			const matchByte = lz.getByte(encoder.reps[0] + 1 + readAhead);
 			rc.encodeLiteralMatched(this.probs, literalOffset, curByte, matchByte);
