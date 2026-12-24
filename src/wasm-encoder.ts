@@ -41,8 +41,8 @@ const MAX_POS = 0x7FFFFFFF;
 /** Larger inputs would need more than wasm's 4 GiB of memory. */
 const MAX_INPUT_SIZE = 1 << 28;
 
-/** As in `alone-encoder.ts`, encoders with a larger dictionary aren't kept. */
-const REUSE_MAX_DICT_SIZE = 1 << 16;
+/** An encoder with more memory isn't kept for the next call. */
+const REUSE_MAX_BYTES = 1 << 24;
 
 let wasmModule: WebAssembly.Module | undefined;
 let unavailable = false;
@@ -99,7 +99,7 @@ function encode(module: WebAssembly.Module, data: Uint8Array, options: ResolvedO
 	result.set(encodeHeader({ lc, lp, pb, dictSize, uncompressedSize: data.length }));
 	result.set(new Uint8Array(buffer, output, size), HEADER_SIZE);
 
-	if (dictSize <= REUSE_MAX_DICT_SIZE) {
+	if (buffer.byteLength <= REUSE_MAX_BYTES) {
 		reusable = encoder;
 	}
 
