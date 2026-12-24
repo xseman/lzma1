@@ -27,7 +27,8 @@
 		"**/*-lock.json",
 		"**/lib",
 		"**/coverage",
-		"docs/benchmarks.*"
+		"docs/benchmarks.*",
+		"src/wasm-*-binary.ts"
 	],
 	"plugins": [
 		"https://plugins.dprint.dev/typescript-0.95.15.wasm",

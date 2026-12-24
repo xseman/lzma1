@@ -21,13 +21,19 @@ function noise(length: number): Uint8Array {
 	return Uint8Array.from({ length }, () => (seed = (Math.imul(seed, 1103515245) + 12345) | 0) >>> 16);
 }
 
-function decodeInTypeScript(data: Uint8Array): Uint8Array {
+function decodeInTypeScript(data: Uint8Array, tolerateEarlyEndMarker = false): Uint8Array {
 	const chunks: Uint8Array[] = [];
-	const decoder = new AloneDecoder((chunk) => chunks.push(chunk.slice()));
+	const decoder = new AloneDecoder((chunk) => chunks.push(chunk.slice()), 0, false, tolerateEarlyEndMarker);
 	decoder.write(data);
 	decoder.end();
 
 	return new Uint8Array(Buffer.concat(chunks));
+}
+
+function withSize(data: Uint8Array, size: number): Uint8Array {
+	const copy = data.slice();
+	new DataView(copy.buffer).setBigUint64(5, BigInt(size), true);
+	return copy;
 }
 
 function withUnknownSize(data: Uint8Array): Uint8Array {
@@ -92,6 +98,78 @@ describe("decompressWithWasm()", () => {
 
 		expect(() => decodeInTypeScript(data)).toThrow("match distance is too large");
 		expect(decompressWithWasm(data, false, undefined, Infinity)).toBeUndefined();
+	});
+
+	test("accepts only the damaged streams that the TypeScript decoder accepts", () => {
+		const random = noise(6000);
+		let accepted = 0;
+		let rejected = 0;
+
+		for (let i = 0; i < 40; ++i) {
+			// Ends with a match at a distance of more or less than 4 KiB
+			const matchLength = 20 + i;
+			const input = new Uint8Array(5000 + i + matchLength);
+			input.set(random.subarray(i, 5000 + 2 * i));
+			const from = i % 2 === 0 ? 100 : 4000;
+			input.copyWithin(5000 + i, from, from + matchLength);
+
+			for (const endMarker of [false, true]) {
+				const data = compressData(input, { level: 5, endMarker });
+				const smallDict = data.slice();
+				new DataView(smallDict.buffer).setUint32(1, 1, true);
+				const firstByte = data.slice();
+				firstByte[13] = 1;
+				const damaged = [
+					data,
+					smallDict,
+					withUnknownSize(smallDict),
+					firstByte,
+					withSize(data, input.length - 1),
+					withSize(data, input.length + 1),
+					withSize(data, input.length - matchLength),
+				];
+				for (let cut = 1; cut <= 8; ++cut) {
+					damaged.push(data.subarray(0, -cut), withUnknownSize(data).subarray(0, -cut));
+				}
+				for (let k = 1; k <= 12; ++k) {
+					const flipped = data.slice();
+					flipped[k <= 6 ? data.length - k : 13 + k * 61] ^= 1 << (i % 8);
+					damaged.push(flipped, withUnknownSize(flipped));
+				}
+
+				for (const stream of damaged) {
+					for (const tolerate of [false, true]) {
+						let expected: Uint8Array | undefined;
+						try {
+							expected = decodeInTypeScript(stream, tolerate);
+							++accepted;
+						} catch {
+							// WebAssembly leaves the error to this decoder.
+							++rejected;
+						}
+						expect(decompressWithWasm(stream, tolerate, undefined, Infinity)).toEqual(expected);
+					}
+				}
+			}
+		}
+
+		// 160 of them aren't damaged.
+		expect(accepted).toBeGreaterThan(160);
+		expect(rejected).toBeGreaterThan(200);
+	});
+
+	test.each([false, true])("rejects a truncated stream that the bytes after it in memory complete (end marker: %p)", (endMarker) => {
+		// The output follows the input, so its first byte replaces the missing
+		// one. At this length, that byte is read only at the very end.
+		const input = noise(1598);
+		input[0] = 0;
+		const data = compressData(input, { level: 1, endMarker });
+		expect(data[data.length - 1]).toBe(0);
+
+		const stream = endMarker ? withUnknownSize(data) : data;
+
+		expect(decompressWithWasm(stream, false, undefined, Infinity)).toEqual(input);
+		expect(decompressWithWasm(stream.subarray(0, -1), false, undefined, Infinity)).toBeUndefined();
 	});
 
 	test("takes no more memory than the output limit needs", () => {

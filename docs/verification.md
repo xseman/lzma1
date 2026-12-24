@@ -1823,14 +1823,16 @@ Change: `wasm/decoder.ts` is a second port of the LZMA decoder, written in
 AssemblyScript. `decompress()`, `decompressString()`, `decompressRawLzma1()`, the
 same methods of `LZMA`, and the async forms without a progress callback use it
 through `src/wasm-decoder.ts` for inputs from 1 KiB to 256 MiB. Streams, LZMA2,
-and any failure use the TypeScript decoder.
+declared sizes above 256 MiB or the output limit, and any failure use the
+TypeScript decoder. An output of unknown size above 256 MiB is therefore decoded
+up to there twice.
 
 Argument:
 
 - _Errors._ An invalid header throws from the same `decodeHeader` as in
   `AloneDecoder`. The WebAssembly decoder itself reports no error. If it can't
-  finish a stream within the limits, the TypeScript decoder decodes the whole input again
-  and throws. So it is enough that the WebAssembly decoder accepts only what the
+  finish a stream within the limits, the TypeScript decoder decodes the whole input again,
+  and returns or throws. So it is enough that the WebAssembly decoder accepts only what the
   TypeScript decoder accepts, with the same output.
 - _Truncated input._ `inPos` never decreases, and a stream is accepted only with
   `inPos <= inEnd`. So no accepted stream used a byte past the input. The bytes
@@ -1853,6 +1855,10 @@ Argument:
   state is in globals and in memory, below the output's end, so it continues after
   the memory grows, and in another instance after `save()`, a copy and
   `restore()`.
+- _Reuse._ An instance is used for many streams, but nothing of an earlier one can
+  be read as data: `start` sets every global and all probabilities in use, the byte
+  before the first literal counts as 0, and a match starts inside the output. Only
+  reads past `inEnd` see old bytes, and such a stream is rejected.
 - _Output bounds._ A symbol starts at least 280 bytes before the end of the output
   block. A match of `len` bytes writes at most `max(11, len + 7)` bytes, so at most
   280.
