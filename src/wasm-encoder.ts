@@ -113,15 +113,15 @@ function encode(module: WebAssembly.Module, data: Uint8Array, options: ResolvedO
 	const depthLimit = depth > 0 ? depth : isHc4 ? 4 + (niceLen >>> 2) : 16 + (niceLen >>> 1);
 	const size = exports.encode(hash2, hash3, hash4, tree, input, output, data.length, dictSize, hash4Size - 1, niceLen, depthLimit, lc, lp, pb, options.mode === "fast" ? 1 : 0, isHc4 ? 1 : 0, fresh ? 1 : 0);
 
-	const result = new Uint8Array(HEADER_SIZE + size);
-	result.set(encodeHeader({ lc, lp, pb, dictSize, uncompressedSize: data.length }));
-	result.set(new Uint8Array(buffer, output, size), HEADER_SIZE);
-
 	if (isLarge) {
 		reusableLarge = new WeakRef(encoder);
 	} else {
 		reusable = encoder;
 	}
+
+	const result = new Uint8Array(HEADER_SIZE + size);
+	result.set(encodeHeader({ lc, lp, pb, dictSize, uncompressedSize: data.length }));
+	result.set(new Uint8Array(buffer, output, size), HEADER_SIZE);
 
 	return result;
 }
