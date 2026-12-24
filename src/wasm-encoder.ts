@@ -3,7 +3,11 @@
  * a port of the TypeScript encoder with the same output.
  */
 
-import { getHash4Size } from "./hash234.js";
+import {
+	getHash4Size,
+	HASH_2_SIZE,
+	HASH_3_SIZE,
+} from "./hash234.js";
 import {
 	encodeHeader,
 	HEADER_SIZE,
@@ -41,7 +45,7 @@ const MAX_POS = 0x7FFFFFFF;
 /** Larger inputs would need more than wasm's 4 GiB of memory. */
 const MAX_INPUT_SIZE = 1 << 28;
 
-/** An encoder with more memory is kept only until it is garbage collected. */
+/** An encoder with larger tables and buffers is kept only until it is garbage collected. */
 const KEEP_MAX_BYTES = 1 << 24;
 
 let wasmModule: WebAssembly.Module | undefined;
@@ -84,12 +88,22 @@ function encode(module: WebAssembly.Module, data: Uint8Array, options: ResolvedO
 	const sizeClass = 2 ** Math.ceil(Math.log2(Math.max(data.length, 64)));
 	const key = `${options.matchFinder},${dictSize},${sizeClass}`;
 
-	let encoder = reusable ?? reusableLarge?.deref();
-	reusable = undefined;
-	reusableLarge = undefined;
+	const treeSize = (isHc4 ? 4 : 8) * (dictSize + 1);
+	const outputSize = sizeClass * 1.25 + PAGE_SIZE;
+
+	// Small inputs don't use the large encoder: each use delays its collection.
+	const isLarge = 4 * (HASH_2_SIZE + HASH_3_SIZE + hash4Size) + treeSize + sizeClass + outputSize > KEEP_MAX_BYTES;
+	let encoder = isLarge ? reusableLarge?.deref() : reusable;
 	const fresh = encoder?.key !== key || encoder.exports.getLzPos() > MAX_POS - 2 * (dictSize + 1) - data.length;
 	if (encoder === undefined || fresh) {
-		encoder = layOut(encoder?.exports ?? instantiate(module), key, hash4Size, (isHc4 ? 4 : 8) * (dictSize + 1), sizeClass);
+		encoder = layOut(encoder?.exports ?? instantiate(module), key, hash4Size, treeSize, sizeClass, outputSize);
+	}
+
+	// Dropped if encoding fails, but still usable if its memory couldn't grow.
+	if (isLarge) {
+		reusableLarge = undefined;
+	} else {
+		reusable = undefined;
 	}
 
 	const { exports, hash2, hash3, hash4, tree, input, output } = encoder;
@@ -103,10 +117,10 @@ function encode(module: WebAssembly.Module, data: Uint8Array, options: ResolvedO
 	result.set(encodeHeader({ lc, lp, pb, dictSize, uncompressedSize: data.length }));
 	result.set(new Uint8Array(buffer, output, size), HEADER_SIZE);
 
-	if (buffer.byteLength <= KEEP_MAX_BYTES) {
-		reusable = encoder;
-	} else {
+	if (isLarge) {
 		reusableLarge = new WeakRef(encoder);
+	} else {
+		reusable = encoder;
 	}
 
 	return result;
@@ -117,7 +131,7 @@ function instantiate(module: WebAssembly.Module): EncoderExports {
 }
 
 /** Places the tables, the input and the output in memory, and clears the tables. */
-function layOut(exports: EncoderExports, key: string, hash4Size: number, treeSize: number, sizeClass: number): Encoder {
+function layOut(exports: EncoderExports, key: string, hash4Size: number, treeSize: number, sizeClass: number, outputSize: number): Encoder {
 	let end: number = exports.FIXED_END.value;
 	const allocate = (size: number): number => {
 		const start = end;
@@ -125,12 +139,12 @@ function layOut(exports: EncoderExports, key: string, hash4Size: number, treeSiz
 		return start;
 	};
 
-	const hash2 = allocate(4 << 10);
-	const hash3 = allocate(4 << 16);
+	const hash2 = allocate(4 * HASH_2_SIZE);
+	const hash3 = allocate(4 * HASH_3_SIZE);
 	const hash4 = allocate(4 * hash4Size);
 	const tree = allocate(treeSize);
 	const input = allocate(sizeClass);
-	const output = allocate(sizeClass * 1.25 + PAGE_SIZE);
+	const output = allocate(outputSize);
 
 	const { memory } = exports;
 	const missing = end - memory.buffer.byteLength;

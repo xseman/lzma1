@@ -9,9 +9,9 @@
 import { CRC32_TABLE } from "./crc32.js";
 import { normalizePositions } from "./lz-encoder.js";
 
-const HASH_2_SIZE = 1 << 10;
+export const HASH_2_SIZE = 1 << 10;
 export const HASH_2_MASK = HASH_2_SIZE - 1;
-const HASH_3_SIZE = 1 << 16;
+export const HASH_3_SIZE = 1 << 16;
 export const HASH_3_MASK = HASH_3_SIZE - 1;
 
 // An int32 copy saves converting the exported table's unsigned numbers on
