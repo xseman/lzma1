@@ -141,6 +141,7 @@ describe("HC4 skip()", () => {
 
 			expect(a.count).toBe(b.count);
 			expect(a.dist.slice(0, a.count)).toEqual(b.dist.slice(0, b.count));
+			expect(a.len.slice(0, a.count)).toEqual(b.len.slice(0, b.count));
 		}
 	});
 });
