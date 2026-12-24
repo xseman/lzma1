@@ -1741,3 +1741,31 @@ Argument:
   assignments. The source is another position's block, as the entry "Reps copied
   with element assignments" says.
 - _State._ Nothing writes `opts.state[optCur]` during the calls that receive it.
+
+### One-shot compression in WebAssembly (prototype)
+
+Change: `wasm/encoder.ts` is a second port of the normal-mode encoder with BT4,
+written in AssemblyScript. `compress()` uses it through `src/wasm-encoder.ts`
+when the options select that mode and match finder, without an end marker. Every
+other path, and any failure to compile, allocate or run it, uses the TypeScript
+encoder.
+
+This entry isn't the full argument that a coder change needs. It lists what
+differs from the TypeScript encoder and why each difference should not change the
+output:
+
+- _The window doesn't move._ The whole input is in memory, and the lookahead is
+  the rest of the input. The TypeScript encoder starts a symbol only with
+  `keepSizeAfter` bytes of lookahead or at the end of the input. No read goes
+  further than that, so both see the same bytes and the same limits.
+- _No normalization._ `compressWithWasm` clears the tables before `lzPos` could
+  reach `MAX_POS`, and never passes an input long enough to reach it in one call.
+- _Reused tables._ As in `BT4.reset`, positions continue `cyclicSize` further, so
+  old entries are too far back to be used.
+- _Words._ `extendMatch` compares 8 bytes only while all of them are below the
+  limit, and the lowest differing byte is the first one, as in `getLongMatchLen`.
+- _Prices._ The tables are always computed, where the TypeScript encoder copies
+  precomputed ones as long as the models have their initial probabilities.
+- _Output bounds._ The output is the last block in memory. An output larger than
+  its block runs past the end of memory and traps, or stays in unused memory.
+  The caller then uses the TypeScript encoder, or gets the correct bytes.
