@@ -45,7 +45,7 @@ const MATCH_LEN = 818;
 const REP_LEN = 1332;
 const LITERAL = 1846;
 
-let hash2Table: usize, hash3Table: usize, hash4Table: usize, tree: usize, buf: usize, out: usize, outStart: usize;
+let hash2Table: usize, hash3Table: usize, hash4Table: usize, tree: usize, buf: usize, out: usize;
 let niceLen: i32, depthLimit: i32, cyclicSize: i32, hash4Mask: i32, lc: i32, literalPosMask: i32, posMask: i32, inputSize: i32, distSlotPricesSize: i32, lenSymbols: i32;
 let readPos: i32, lzPos: i32, cyclicPos: i32, readAhead: i32, back: i32, state: i32, rep0: i32, rep1: i32, rep2: i32, rep3: i32;
 let optCur: i32, optEnd: i32, matchCount: i32, distPriceCount: i32, alignPriceCount: i32, delta2Found: i32, delta3Found: i32;

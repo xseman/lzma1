@@ -1790,9 +1790,12 @@ Argument:
 ### One-shot compression in WebAssembly (prototype)
 
 Change: `wasm/encoder.ts` is a second port of the encoder, with both modes and
-both match finders, written in AssemblyScript. `compress()` uses it through
-`src/wasm-encoder.ts` unless `endMarker` is set. Every other path, and any
-failure to compile, allocate or run it, uses the TypeScript encoder.
+both match finders, written in AssemblyScript. One-shot compression, which is
+`compress()`, `compressString()`, the same methods of `LZMA`, and
+`compressAsync()` without a progress callback, uses it through
+`src/wasm-encoder.ts` unless `endMarker` is set. Streams, other async
+compression, and any failure to compile, allocate or run it use the TypeScript
+encoder.
 
 This entry isn't the full argument that a coder change needs. It lists what
 differs from the TypeScript encoder and why each difference should not change the

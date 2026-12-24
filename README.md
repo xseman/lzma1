@@ -38,6 +38,8 @@ standard APIs.
 - Errors on truncated input and on most corrupted input
 - A memory limit for untrusted raw data, in KiB like XZ for Java's
 - An optional output size limit, to defend against "decompression bomb" attacks
+- One-shot compression in WebAssembly, or in TypeScript where a content security
+  policy blocks WebAssembly
 - No dependencies, runs in browsers, workers, Node.js, Deno and Bun
 
 ## Installation

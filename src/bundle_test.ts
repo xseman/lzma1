@@ -18,6 +18,9 @@ const INDEX = fileURLToPath(new URL("index.ts", import.meta.url));
 const RAW = ["KiB of memory would be needed", "memoryLimitKb"];
 const LZMA2 = ["LZMA2", "getMemoryUsageKb"];
 
+// The start of every base64 encoded WebAssembly module.
+const WASM = "AGFzbQ";
+
 // Text only the `.lzma` decoder in `alone-decoder.ts` contains.
 const ALONE = ["end marker before the declared size"];
 
@@ -52,6 +55,14 @@ describe("tree shaking", () => {
 		for (const text of [...RAW, ...LZMA2, ...SHARED_METHODS]) {
 			expect(code).not.toContain(text);
 		}
+	});
+
+	test("keeps the WebAssembly encoder only in an app that imports compress", async () => {
+		const [compressing, streaming, decompressing] = await Promise.all([["compress"], ["Compress"], ["decompress"]].map(bundle));
+
+		expect(compressing).toContain(WASM);
+		expect(streaming).not.toContain(WASM);
+		expect(decompressing).not.toContain(WASM);
 	});
 
 	test("keeps raw LZMA1 decoding and leaves LZMA2 out of an app that imports decompressRawLzma1", async () => {
