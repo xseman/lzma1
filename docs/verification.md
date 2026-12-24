@@ -50,9 +50,14 @@ the repository's file names, layout and porting rules. Translation policy: Java
 `int[]` becomes `Int32Array` and `byte[]` becomes `Uint8Array` (typed arrays are
 the faithful rendering of Java primitive arrays, since stores narrow the same
 way); `short[]` probabilities become `Uint16Array`; Java's `long low` in the
-range encoder becomes a JavaScript number, backed by the bound argument in the
-hazard checklist; and the API code's known-size plumbing (the input size and a
-reduced optimum-window size passed into the coders) is kept.
+range encoder becomes a JavaScript number; and the API code's known-size plumbing
+(the input size and a reduced optimum-window size passed into the coders) is
+kept.
+
+Bound for `low` in the translated range encoder: at the start and after a
+`shiftLow`, `low` and `range` are both below 2^32, and `low + range` never grows
+before the next one. So `low < 2^33`, a double holds it exactly, and the carry is
+0 or 1. "Range encoder in int32 with immediate carries" replaces this form.
 
 ### File-by-file ledger
 
@@ -688,7 +693,9 @@ without a limit fails the same way under a limit nothing reaches.
 
 - **Signed versus unsigned shifts:** every Java `>>>` kept as `>>>`; `>>` only
   where Java has it (`prevByte >> (8 - lc)`, `distSlot >> 1`), on non-negative
-  operands.
+  operands, and in the masked probability updates, where the operand can be
+  negative and `>>` rounds down; see "Bits of literals and distances without a
+  branch" and "Range encoder in int32 with immediate carries".
 - **Int overflow and truncation:** `range`, `code`, `low` and `bound` are int32
   values that stand for unsigned ones: `| 0` or a shift follows every sum, `>>> 0`
   goes on both sides of every ordered comparison, and `Math.imul` is exact because
