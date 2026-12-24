@@ -6,14 +6,17 @@ import {
 
 import {
 	BIT_MODEL_TOTAL,
+	BIT_MODEL_TOTAL_BITS,
 	initProbs,
+	MOVE_BITS,
 	PROB_INIT,
+	type Probs,
 } from "./range-coder.js";
 import { RangeDecoder } from "./range-decoder.js";
 import {
 	createPriceTable,
 	getBitPrice,
-	getBitTreePrice,
+	getBitTreePrices,
 	getDirectBitsPrice,
 	getReverseBitTreePrice,
 	RangeEncoder,
@@ -35,8 +38,73 @@ function encode(fn: (rc: RangeEncoder) => void): Uint8Array {
 	return rc.finish();
 }
 
-function decoder(bytes: Uint8Array): RangeDecoder {
-	const rc = new RangeDecoder();
+/** The bit decoding of XZ for Java's `RangeDecoder`, which `LzmaDecoder` does in place. */
+class BitDecoder extends RangeDecoder {
+	decodeBit(probs: Probs, index: number): number {
+		this.normalize();
+
+		const prob = probs[index];
+		const bound = Math.imul(this.range >>> BIT_MODEL_TOTAL_BITS, prob);
+		let bit: number;
+
+		if (this.code >>> 0 < bound >>> 0) {
+			this.range = bound;
+			probs[index] = prob + ((BIT_MODEL_TOTAL - prob) >>> MOVE_BITS);
+			bit = 0;
+		} else {
+			this.range = (this.range - bound) | 0;
+			this.code = (this.code - bound) | 0;
+			probs[index] = prob - (prob >>> MOVE_BITS);
+			bit = 1;
+		}
+
+		return bit;
+	}
+
+	decodeBitTree(probs: Probs, offset: number, bits: number): number {
+		let symbol = 1;
+
+		do {
+			symbol = (symbol << 1) | this.decodeBit(probs, offset + symbol);
+		} while (symbol < 1 << bits);
+
+		return symbol - (1 << bits);
+	}
+
+	decodeReverseBitTree(probs: Probs, offset: number, bits: number): number {
+		let symbol = 1;
+		let i = 0;
+		let result = 0;
+
+		do {
+			const bit = this.decodeBit(probs, offset + symbol);
+			symbol = (symbol << 1) | bit;
+			result |= bit << i++;
+		} while (symbol < 1 << bits);
+
+		return result;
+	}
+
+	decodeDirectBits(count: number): number {
+		let result = 0;
+
+		do {
+			this.normalize();
+
+			this.range >>>= 1;
+			// 1 when code < range as 32-bit values (the subtraction wraps
+			// to the same bit pattern as Java's int arithmetic).
+			const t = (this.code - this.range) >>> 31;
+			this.code = (this.code - (this.range & (t - 1))) | 0;
+			result = (result << 1) | (1 - t);
+		} while (--count !== 0);
+
+		return result;
+	}
+}
+
+function decoder(bytes: Uint8Array): BitDecoder {
+	const rc = new BitDecoder();
 	rc.init(bytes, 0);
 	return rc;
 }
@@ -155,13 +223,85 @@ describe("prices", () => {
 		expect(getBitPrice(likelyZero, 0)).toBeLessThan(getBitPrice(1500, 0));
 	});
 
-	test("bit tree prices sum the prices of their bits", () => {
+	test.each([0, 1, 5, 8])("bit tree prices sum the prices of their bits: %i symbols", (count) => {
 		// A 3-bit tree has 8 leaves.
+		const p = Uint16Array.from([0, 100, 400, 700, 1000, 1300, 1600, 1900]);
+		const prices = new Int32Array(10).fill(-1);
+		const expected = prices.slice();
+
+		for (let symbol = 0; symbol < count; ++symbol) {
+			const [high, middle, low] = [symbol >>> 2, (symbol >>> 1) & 1, symbol & 1];
+			expected[1 + symbol] = 50 + getBitPrice(p[1], high) + getBitPrice(p[2 | high], middle) + getBitPrice(p[4 | symbol >>> 1], low);
+		}
+
+		getBitTreePrices(p, 0, 3, 50, prices, 1, count);
+
+		expect(prices).toEqual(expected);
+	});
+
+	test("reverse bit tree prices sum the prices of their bits", () => {
 		const p = probs(8);
 		const bitPrices = [1, 0, 1].map((bit) => getBitPrice(PROB_INIT, bit));
 		const sum = bitPrices.reduce((a, b) => a + b);
 
-		expect(getBitTreePrice(p, 0, 3, 0b101)).toBe(sum);
 		expect(getReverseBitTreePrice(p, 0, 3, 0b101)).toBe(sum);
+	});
+});
+
+/** `RangeEncoder` for direct bits as in XZ for Java: carries wait in `cache` and `cacheSize`. */
+class JavaRangeEncoder {
+	private low = 0n;
+	private range = 0xFFFFFFFFn;
+	private cache = 0n;
+	private cacheSize = 1;
+	private out: number[] = [];
+
+	encodeDirectBits(value: number, count: number): void {
+		while (count > 0) {
+			this.range >>= 1n;
+			if (((value >>> --count) & 1) === 1) this.low += this.range;
+
+			if (this.range < 1n << 24n) {
+				this.range <<= 8n;
+				this.shiftLow();
+			}
+		}
+	}
+
+	take(): number[] {
+		return this.out.splice(0);
+	}
+
+	private shiftLow(): void {
+		const carry = this.low >> 32n;
+
+		if (carry !== 0n || this.low < 0xFF000000n) {
+			this.out.push(Number((this.cache + carry) & 0xFFn));
+			while (--this.cacheSize !== 0) this.out.push(Number((0xFFn + carry) & 0xFFn));
+			this.cache = (this.low >> 24n) & 0xFFn;
+		}
+
+		++this.cacheSize;
+		this.low = (this.low & 0xFFFFFFn) << 8n;
+	}
+}
+
+describe("take()", () => {
+	test("holds back the same bytes for a carry as XZ for Java", () => {
+		const random = createRandom(7);
+
+		for (let i = 0; i < 2_000; i++) {
+			const rc = new RangeEncoder(16);
+			const java = new JavaRangeEncoder();
+
+			for (let j = 0; j < 30; j++) {
+				const count = [1, 7, 8, 16][Math.floor(random() * 4)];
+				const value = [0, 1, 2 ** count - 1, 2 ** count - 2][Math.floor(random() * 4)];
+				rc.encodeDirectBits(value, count);
+				java.encodeDirectBits(value, count);
+
+				expect(Array.from(rc.take())).toEqual(java.take());
+			}
+		}
 	});
 });

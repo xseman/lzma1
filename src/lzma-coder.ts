@@ -4,10 +4,11 @@
  * Ported from XZ for Java (0BSD), `src/org/tukaani/xz/lzma/LZMACoder.java`
  * and `State.java`, by Lasse Collin and Igor Pavlov.
  *
- * The nested coder classes of the Java code (`LiteralCoder.LiteralSubcoder`,
- * `LengthCoder`) are top-level classes here, because TypeScript has no inner
- * classes; subclasses in the encoder and decoder files pass their outer
- * coder explicitly where Java captures it implicitly.
+ * The Java code's nested class `LengthCoder` is a top-level class here,
+ * because TypeScript has no inner classes; its subclass in the encoder
+ * passes the outer coder explicitly where Java captures it implicitly.
+ * `LiteralCoder` is not ported: its subcoder index is written out where it
+ * is used.
  */
 
 import {
@@ -113,15 +114,15 @@ export class State {
 
 export const STATES = State.STATES;
 
-const LIT_STATES = 7;
+export const LIT_STATES = 7;
 
 const LIT_LIT = 0;
-const SHORTREP_LIT_LIT = 3;
-const LIT_MATCH = 7;
-const LIT_LONGREP = 8;
-const LIT_SHORTREP = 9;
-const NONLIT_MATCH = 10;
-const NONLIT_REP = 11;
+export const SHORTREP_LIT_LIT = 3;
+export const LIT_MATCH = 7;
+export const LIT_LONGREP = 8;
+export const LIT_SHORTREP = 9;
+export const NONLIT_MATCH = 10;
+export const NONLIT_REP = 11;
 
 /*
  * The transitions of `State` on a plain state value, so that the optimum
@@ -195,7 +196,6 @@ export abstract class LzmaCoder {
 	readonly posMask: number;
 
 	readonly reps = new Int32Array(REPS);
-	readonly state = new State();
 
 	readonly probs: Probs;
 
@@ -213,36 +213,8 @@ export abstract class LzmaCoder {
 		this.reps[1] = 0;
 		this.reps[2] = 0;
 		this.reps[3] = 0;
-		this.state.reset();
 
 		initProbs(this.probs);
-	}
-}
-
-export abstract class LiteralCoder {
-	private readonly lc: number;
-	private readonly literalPosMask: number;
-
-	constructor(lc: number, lp: number) {
-		this.lc = lc;
-		this.literalPosMask = (1 << lp) - 1;
-	}
-
-	getSubcoderIndex(prevByte: number, pos: number): number {
-		const low = prevByte >> (8 - this.lc);
-		const high = (pos & this.literalPosMask) << this.lc;
-		return low + high;
-	}
-}
-
-export abstract class LiteralSubcoder {
-	readonly probs: Probs;
-	/** Offset of this subcoder's 0x300 probabilities in `probs`. */
-	readonly literalOffset: number;
-
-	constructor(probs: Probs, literalOffset: number) {
-		this.probs = probs;
-		this.literalOffset = literalOffset;
 	}
 }
 

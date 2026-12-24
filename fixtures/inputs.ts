@@ -174,7 +174,19 @@ export function optsCap(size: number, seed: number): Uint8Array<ArrayBuffer> {
 	return output;
 }
 
-export const BUILDERS = { mixed, runs, longDist, repCycle, optsCap };
+/**
+ * Independent bytes, 1 with a probability of 1/20 and otherwise 0, so that a
+ * literal often costs little more than its first bit.
+ */
+export function skewed(size: number, seed: number): Uint8Array<ArrayBuffer> {
+	const randomBelow = makeRng(seed);
+	const output = new Uint8Array(size);
+	for (let i = 0; i < size; i++) output[i] = randomBelow(20) === 0 ? 1 : 0;
+
+	return output;
+}
+
+export const BUILDERS = { mixed, runs, longDist, repCycle, optsCap, skewed };
 
 export type BuilderName = keyof typeof BUILDERS;
 

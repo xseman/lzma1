@@ -6,9 +6,10 @@ import {
 
 import { BT4 } from "./bt4.js";
 import { HC4 } from "./hc4.js";
-import type {
-	LzEncoder,
-	LzEncoderConfig,
+import {
+	getMatchLen,
+	type LzEncoder,
+	type LzEncoderConfig,
 } from "./lz-encoder.js";
 import { MATCH_LEN_MAX } from "./lzma-coder.js";
 
@@ -68,7 +69,7 @@ describe.each(
 				const dist = matches.dist[i];
 
 				expect(dist).toBeLessThan(config.dictSize);
-				expect(mf.getMatchLen(0, dist, len)).toBe(len);
+				expect(getMatchLen(mf.buf, mf.getPos(), dist + 1, 0, len)).toBe(len);
 				if (i > 0) expect(len).toBeGreaterThan(matches.len[i - 1]);
 			}
 		}
@@ -101,7 +102,7 @@ describe.each(
 			mf.skip(10);
 			const matches = mf.getMatches();
 			for (let i = 0; i < matches.count; i++) {
-				expect(mf.getMatchLen(0, matches.dist[i], matches.len[i])).toBe(matches.len[i]);
+				expect(getMatchLen(mf.buf, mf.getPos(), matches.dist[i] + 1, 0, matches.len[i])).toBe(matches.len[i]);
 			}
 		}
 	});
@@ -115,5 +116,32 @@ describe.each(
 		expect(mf.hasEnoughData(0)).toBe(false);
 		mf.setFinishing();
 		expect(mf.hasEnoughData(0)).toBe(true);
+	});
+});
+
+describe("HC4 skip()", () => {
+	const maxPos = 0x7FFFFFFF;
+
+	test.each([
+		["past the end of the cyclic buffer", undefined],
+		["past the position normalization", maxPos - 6_000],
+	])("leaves the same tables as moving one position at a time, %s", (_, lzPos) => {
+		const data = sampleData(12_000);
+		const [skipped, stepped] = [new HC4(config), new HC4(config)];
+		for (const mf of [skipped, stepped]) {
+			if (lzPos !== undefined) Object.assign(mf, { lzPos });
+			mf.fillWindow(data, 0, data.length);
+			mf.setFinishing();
+		}
+
+		for (let pos = 0; pos < data.length - 101; pos += 101) {
+			skipped.skip(100);
+			for (let i = 0; i < 100; i++) stepped.getMatches();
+			const [a, b] = [skipped.getMatches(), stepped.getMatches()];
+
+			expect(a.count).toBe(b.count);
+			expect(a.dist.slice(0, a.count)).toEqual(b.dist.slice(0, b.count));
+			expect(a.len.slice(0, a.count)).toEqual(b.len.slice(0, b.count));
+		}
 	});
 });
