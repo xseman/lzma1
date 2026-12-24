@@ -18,7 +18,7 @@ export const HASH_3_MASK = HASH_3_SIZE - 1;
 // every read; measured faster in fast mode.
 export const CRC32_TABLE_INT32 = Int32Array.from(CRC32_TABLE);
 
-function getHash4Size(dictSize: number): number {
+export function getHash4Size(dictSize: number): number {
 	let h = dictSize - 1;
 	h |= h >>> 1;
 	h |= h >>> 2;

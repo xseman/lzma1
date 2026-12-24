@@ -21,6 +21,7 @@ import {
 	decodeUtf8,
 	encodeUtf8,
 } from "./utf8.js";
+import { compressWithWasm } from "./wasm-encoder.js";
 
 export type { CompressionMode } from "./options.js";
 
@@ -234,6 +235,11 @@ export class LZMA {
 
 /** Compresses `data` with options already checked by `resolveOptions`. */
 function compressResolved(data: Uint8Array, options: ResolvedOptions): Uint8Array {
+	const compressed = compressWithWasm(data, options);
+	if (compressed !== undefined) {
+		return compressed;
+	}
+
 	const encoder = new AloneEncoder(options, data.length, true);
 	encoder.write(data);
 	return encoder.finish();
