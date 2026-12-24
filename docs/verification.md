@@ -1870,7 +1870,7 @@ Argument:
   so it has the same source, which now repeats for `2 * d` bytes. From distance 8
   on, a copy doesn't overlap its source.
 - _Direct bits._ `decodeMatch` computes the mask from the sign of `code - range`, as
-  `RangeDecoder.decodeDirectBits` does. `code >= range` is the same only while
+  `LzmaDecoder.decodeMatch` does. `code >= range` is the same only while
   `code - range < 2^31`. `code < range` holds before the first direct bit. Halving
   an odd range `2n + 1` drops its top value, which no encoder produces. A damaged
   stream can have `code = 2n` there, which leaves `code = range = n` after the
