@@ -1,7 +1,6 @@
 import {
 	describe,
 	expect,
-	spyOn,
 	test,
 } from "bun:test";
 import { spawnSync } from "node:child_process";
@@ -173,17 +172,23 @@ describe("decompressWithWasm()", () => {
 	});
 
 	test("takes no more memory than the output limit needs", () => {
-		const input = new Uint8Array(20 << 20);
-		input.set(noise(4000));
-		const data = withUnknownSize(compressData(input, { level: 1, endMarker: true }));
-		const grow = spyOn(WebAssembly.Memory.prototype, "grow");
+		const script = `let peak = 0;
+			const { grow } = WebAssembly.Memory.prototype;
+			const { compress, decompress } = await import(${JSON.stringify(INDEX)});
+			const input = new Uint8Array(20 << 20);
+			input.set((${noise})(4000));
+			const data = compress(input, { level: 1, endMarker: true }).fill(0xFF, 5, 13);
+			WebAssembly.Memory.prototype.grow = function (pages) {
+				const previous = grow.call(this, pages);
+				peak = Math.max(peak, this.buffer.byteLength);
+				return previous;
+			};
+			const output = decompress(data, { maxOutputLength: input.length });
+			console.log(output.length === input.length, peak > input.length, peak < input.length + (1 << 20));`;
 
-		const output = decompressWithWasm(data, false, undefined, input.length);
-		const pages = grow.mock.calls.reduce((sum, [count]) => sum + count, 0);
-		grow.mockRestore();
+		const result = spawnSync(process.execPath, ["-e", script], { encoding: "utf8" });
 
-		expect(output?.length).toBe(input.length);
-		expect(pages << 16).toBeLessThan(input.length + (5 << 20));
+		expect(result.stdout).toBe("true true true\n");
 	});
 
 	test("reuses a decoder that is too large to keep", () => {
