@@ -1577,11 +1577,11 @@ Change, in `range-encoder.ts` and `lzma-encoder.ts`:
 2. `shiftLow`, `cache` and `cacheSize` are gone. A renormalization writes
    `low >>> 24` to `buf` at once. When adding to `low` overflows 32 bits,
    `carry()` adds 1 to the number formed by the written bytes.
-3. `encodeBitTree`, `encodeReverseBitTree`, `encodeDirectBits` and two new
-   methods for literals, `encodeLiteralNormal` and `encodeLiteralMatched`, code
-   their bits in place, with the fields in locals. They select with `mask` (-1
-   for a 1 bit, else 0) instead of branching, and renormalize by
-   `shift = Math.clz32(range) & 8`. The literal methods replace the loops of
+3. `encodeBitTree`, `encodeReverseBitTree`, `encodeDirectBits` and a new method,
+   `encodeLiteralMatched`, code their bits in place, with the fields in locals.
+   They select with `mask` (-1 for a 1 bit, else 0) instead of branching, and
+   renormalize by `shift = Math.clz32(range) & 8`. `encodeLiteralMatched`, and
+   `encodeBitTree` with 8 bits for unmatched literals, replace the loops of
    `LiteralSubencoder`, which is gone.
 4. `buf` starts with the 0 byte that the Java code's initial `cache` becomes.
    `take()` keeps back the last `getPendingSize()` bytes, `writeBytes()` inserts
@@ -1636,6 +1636,11 @@ Argument:
   than 26 bits, and each bit writes at most one byte past `size`. `encodeBit`,
   `writeBytes`, `reset` and `finish` make room for what they write. The larger
   first allocation in `alone-encoder.ts` only avoids growing for tiny inputs.
+- _Bit trees._ `encodeBitTree` keeps the tree index and the bits left to code in
+  one number. With `n` bits, `n <= 8` at every call, and a symbol `s < 2^n`, it
+  starts as `(2^n | s) << (8 - n)` and is shifted left once per bit. After `k`
+  bits, `symbol >>> 8` is `(2^n | s) >>> (n - k)`, the old index, and bit 7 is
+  the old `(s >>> (n - 1 - k)) & 1`. It first reaches `0x100 << n` after `n` bits.
 - _Literals._ The bits, their order and their indexes are those of the old
   loops, and the subcoder offset is `getSubcoderIndex`'s expression. `encodeInit`
   runs right after a reset, where the state is a literal state, so it always took
@@ -1734,8 +1739,8 @@ Change, in `lzma-encoder-normal.ts`:
    price of the bit that announces a literal is below the next position's price,
    or if literal + rep0 needs it.
 3. `calcNormalMatchPrices` has one loop for lengths 2 to 4 and one for longer
-   lengths. The rare prices that end in literal + rep0 are in
-   `priceRepLitRep0` and `priceMatchLitRep0`.
+   lengths. The rare prices that end in literal + rep0 are in `priceLitRep0`, which
+   takes the state after the first match, long rep or not, as a parameter.
 4. `updateOptStateAndReps` returns the state it stores, the callers pass it on, and
    the rotation of the reps is written out for each of the four cases. `nextState`
    is a local.

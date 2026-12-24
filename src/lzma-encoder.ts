@@ -499,7 +499,7 @@ export class LiteralEncoder {
 		// no previous byte in the dictionary so the encode function
 		// wouldn't work.
 		const encoder = this.encoder;
-		rc.encodeLiteralNormal(this.probs, LITERAL, encoder.lz.getByte(encoder.readAhead));
+		rc.encodeBitTree(this.probs, LITERAL, 8, encoder.lz.getByte(encoder.readAhead));
 		encoder.state.updateLiteral();
 	}
 
@@ -513,7 +513,7 @@ export class LiteralEncoder {
 		const curByte = lz.getByte(readAhead);
 
 		if (encoder.state.isLiteral()) {
-			rc.encodeLiteralNormal(this.probs, literalOffset, curByte);
+			rc.encodeBitTree(this.probs, literalOffset, 8, curByte);
 		} else {
 			const matchByte = lz.getByte(encoder.reps[0] + 1 + readAhead);
 			rc.encodeLiteralMatched(this.probs, literalOffset, curByte, matchByte);

@@ -647,32 +647,31 @@ export class LzmaEncoderNormal extends LzmaEncoder {
 
 			const off2 = readPos + len + 1;
 			if (buf[off2] === buf[off2 - delta] && buf[off2 + 1] === buf[off2 + 1 - delta]) {
-				this.priceRepLitRep0(pos, optCur, optState, rep, len, delta, len2Limit, longRepPrice + lenPrices[len - MATCH_LEN_MIN]);
+				this.priceLitRep0(pos, optCur, stateAfterLongRep(optState), rep, len, delta, len2Limit, longRepPrice + lenPrices[len - MATCH_LEN_MIN]);
 			}
 		}
 
 		return startLen;
 	}
 
-	/** Cold path for long rep + literal + rep0 (only entered when 2+ bytes match after the literal). */
-	private priceRepLitRep0(
+	/** Cold path for long rep or normal match + literal + rep0 (only entered when 2+ bytes match after the literal). */
+	private priceLitRep0(
 		pos: number,
 		optCur: number,
-		optState: number,
-		rep: number,
+		state: number,
+		back: number,
 		len: number,
 		delta: number,
 		len2Limit: number,
-		repPrice: number,
+		firstPrice: number,
 	): void {
 		const buf = this.lz.buf;
 		const readPos = this.lz.getPos();
 		const len2 = getMatchLen(buf, readPos + len + 1, delta, 2, len2Limit);
 
-		const nextState1 = stateAfterLongRep(optState);
-		const price = repPrice
-			+ this.literalEncoder.getPrice(buf[readPos + len], buf[readPos], buf[readPos + len - 1], pos + len, nextState1)
-			+ this.getLongRepAndLenPrice(0, len2, stateAfterLiteral(nextState1), (pos + len + 1) & this.posMask);
+		const price = firstPrice
+			+ this.literalEncoder.getPrice(buf[readPos + len], buf[readPos], buf[readPos + len - 1], pos + len, state)
+			+ this.getLongRepAndLenPrice(0, len2, stateAfterLiteral(state), (pos + len + 1) & this.posMask);
 
 		const i = optCur + len + 1 + len2;
 		const opts = this.opts;
@@ -684,41 +683,7 @@ export class LzmaEncoderNormal extends LzmaEncoder {
 		this.optEnd = optEnd;
 
 		if (price < optPrice[i]) {
-			opts.set3(i, price, optCur, rep, len, 0);
-		}
-	}
-
-	/** Cold path for normal match + literal + rep0 (only entered when 2+ bytes match after the literal). */
-	private priceMatchLitRep0(
-		pos: number,
-		optCur: number,
-		optState: number,
-		back: number,
-		matchLen: number,
-		delta: number,
-		len2Limit: number,
-		matchAndLenPrice: number,
-	): void {
-		const buf = this.lz.buf;
-		const readPos = this.lz.getPos();
-		const len2 = getMatchLen(buf, readPos + matchLen + 1, delta, 2, len2Limit);
-
-		const nextState1 = stateAfterMatch(optState);
-		const price = matchAndLenPrice
-			+ this.literalEncoder.getPrice(buf[readPos + matchLen], buf[readPos], buf[readPos + matchLen - 1], pos + matchLen, nextState1)
-			+ this.getLongRepAndLenPrice(0, len2, stateAfterLiteral(nextState1), (pos + matchLen + 1) & this.posMask);
-
-		const i = optCur + matchLen + 1 + len2;
-		const opts = this.opts;
-		const optPrice = opts.price;
-		let optEnd = this.optEnd;
-		while (optEnd < i) {
-			optPrice[++optEnd] = INFINITY_PRICE;
-		}
-		this.optEnd = optEnd;
-
-		if (price < optPrice[i]) {
-			opts.set3(i, price, optCur, back, matchLen, 0);
+			opts.set3(i, price, optCur, back, len, 0);
 		}
 	}
 
@@ -814,7 +779,7 @@ export class LzmaEncoderNormal extends LzmaEncoder {
 					const off2 = readPos + matchLen + 1;
 					const delta = dist + 1;
 					if (buf[off2] === buf[off2 - delta] && buf[off2 + 1] === buf[off2 + 1 - delta]) {
-						this.priceMatchLitRep0(pos, optCur, optState, back, matchLen, delta, len2Limit, lastPrice);
+						this.priceLitRep0(pos, optCur, stateAfterMatch(optState), back, matchLen, delta, len2Limit, lastPrice);
 					}
 				}
 
@@ -856,7 +821,7 @@ export class LzmaEncoderNormal extends LzmaEncoder {
 				const off2 = readPos + matchLen + 1;
 				const delta = dist + 1;
 				if (buf[off2] === buf[off2 - delta] && buf[off2 + 1] === buf[off2 + 1 - delta]) {
-					this.priceMatchLitRep0(pos, optCur, optState, back, matchLen, delta, len2Limit, basePrice + lenPrices[matchLen - MATCH_LEN_MIN]);
+					this.priceLitRep0(pos, optCur, stateAfterMatch(optState), back, matchLen, delta, len2Limit, basePrice + lenPrices[matchLen - MATCH_LEN_MIN]);
 				}
 			}
 
