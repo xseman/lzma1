@@ -687,7 +687,7 @@ the limit, as `createOneShotDecoder` does.
 `outputLimitChecks` in `fixtures/identity.ts` tests this on every committed
 `.lzma` fixture, half of them with an unknown size, every `.lzma2` fixture and
 every malformed `.lzma`, raw LZMA1 and raw LZMA2 case, decoding the `.lzma` data
-both with and without `tolerateEarlyEndMarker`: 1,915 cases. At a limit of the
+both with and without `tolerateEarlyEndMarker`: 1,919 cases. At a limit of the
 output's length, the output is unchanged, and one byte less throws an
 `OutputLimitError`. For a fixture with a known size, one byte less with the
 option is the tolerated `maxOutputLength + 1` case above. A case that fails
@@ -1623,9 +1623,14 @@ Argument:
 - _A carry stops inside the pending bytes._ The top of the interval,
   `low + range`, never grows. When a byte is written, `low < 2^32` and
   `range < 2^32`, so the top is below 2 units of the last written byte's place.
-  So at most one carry can come from below any written byte, and it stops at the
-  last byte that isn't 0xFF: the byte `cache` holds. The first byte is 0, so
-  `carry()` never leaves the buffer.
+  So at most one carry can enter any written byte from below it. If the first
+  pending byte isn't 0xFF, as the leading 0 byte, a carry stops there at the
+  latest. If it is 0xFF, `getPendingSize()` stopped there because of the latest
+  carry. Either `size === carrySize`, and that carry entered the last byte, so
+  no other can come before the next write. Or the first pending byte is the first
+  one written after that carry, which entered the byte before it, so no other can
+  get past the first pending byte. So `take()` can leave only 0xFF bytes in the
+  buffer, but `carry()` never leaves it.
 - _Same chunks from `take()`._ `cacheSize` counts the bytes since the last one
   the old code settled. Without a carry since the last write, that is the last
   byte other than 0xFF and those after it, except that the first byte written
