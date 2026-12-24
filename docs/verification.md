@@ -1744,11 +1744,10 @@ Argument:
 
 ### One-shot compression in WebAssembly (prototype)
 
-Change: `wasm/encoder.ts` is a second port of the normal-mode encoder with BT4,
-written in AssemblyScript. `compress()` uses it through `src/wasm-encoder.ts`
-when the options select that mode and match finder, without an end marker. Every
-other path, and any failure to compile, allocate or run it, uses the TypeScript
-encoder.
+Change: `wasm/encoder.ts` is a second port of the encoder, with both modes and
+both match finders, written in AssemblyScript. `compress()` uses it through
+`src/wasm-encoder.ts` unless `endMarker` is set. Every other path, and any
+failure to compile, allocate or run it, uses the TypeScript encoder.
 
 This entry isn't the full argument that a coder change needs. It lists what
 differs from the TypeScript encoder and why each difference should not change the
@@ -1760,8 +1759,8 @@ output:
   further than that, so both see the same bytes and the same limits.
 - _No normalization._ `compressWithWasm` clears the tables before `lzPos` could
   reach `MAX_POS`, and never passes an input long enough to reach it in one call.
-- _Reused tables._ As in `BT4.reset`, positions continue `cyclicSize` further, so
-  old entries are too far back to be used.
+- _Reused tables._ As in `BT4.reset` and `HC4.reset`, positions continue
+  `cyclicSize` further, so old entries are too far back to be used.
 - _Words._ `extendMatch` compares 8 bytes only while all of them are below the
   limit, and the lowest differing byte is the first one, as in `getLongMatchLen`.
 - _Prices._ The tables are always computed, where the TypeScript encoder copies
