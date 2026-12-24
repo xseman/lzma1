@@ -1534,7 +1534,9 @@ Modulo 2^32:
 
 Change, in `lz-decoder.ts`: `repeat` keeps the write position in a local variable.
 Copies of 32 bytes or more use `fill` for distance 0 and `copyWithin` for every
-other distance, where overlapping copies used to go byte by byte.
+other distance, where overlapping copies used to go byte by byte. The copies that
+double in size are those of `LZDecoder.repeat` in XZ for Java, which has them since
+commit `09e93bd`.
 
 Argument. A step copies `count` bytes from `back` to `pos`, and both ranges lie
 inside the buffer, as before. The byte loop is the definition: byte `pos + j`
@@ -1602,6 +1604,14 @@ Argument:
   `shiftLow`, and holds back `cache` and `cacheSize - 1` bytes 0xFF for it. The
   new code adds it at once. Appending `low >>> 24` and shifting is the same step
   in both, so after the final flush the integers are equal.
+- _Invariant._ Between calls, until `finish()`, the last `getPendingSize()`
+  bytes of `buf` are the `cacheSize` bytes the old code still held back, with
+  any carry already added. The bytes before them are the ones it had written.
+  `take()` and `writeBytes()` move the pending bytes, `size`, `carrySize` and
+  `carryEnd` by the same distance, so `size === carrySize` keeps its value.
+  While it is true, `carryEnd` still marks the first pending byte. Otherwise
+  `carryEnd` isn't read. A `carrySize` before the first pending byte stays
+  before it, and the scan still stops at that byte, because it isn't 0xFF.
 - _Same length._ With `n` renormalizations, the old code calls `shiftLow`
   `n + 5` times. A call either settles all `cacheSize` bytes it holds back and
   then holds one new byte, or settles none and holds one more. Either way, the
