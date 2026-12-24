@@ -535,7 +535,7 @@ function convertOpts(): i32 {
 	return cur;
 }
 
-function priceLiteralRep0(p: usize, pos: i32, st1: i32, bk: i32, len: i32, delta: usize, limit: i32, base: i32): void {
+function priceLitRep0(p: usize, pos: i32, st1: i32, bk: i32, len: i32, delta: usize, limit: i32, base: i32): void {
 	const off = p + <usize> len + 1, len2 = <i32> (extendMatch(off + 2, delta, off + <usize> limit) - off);
 	const price = base + getLiteralPrice(load<u8>(p + <usize> len), load<u8>(p), load<u8>(p + <usize> len - 1), pos + len, st1) + getLongRep0AndLenPrice(len2, stateAfterLiteral(st1), (pos + len + 1) & posMask);
 	const i = optCur + len + 1 + len2;
@@ -645,7 +645,7 @@ function calcLongRepPrices(c: usize, p: usize, pos: i32, posState: i32, avail: i
 		const l2 = min(avail - len - 1, niceLen);
 		if (l2 < 2) continue;
 		const off = p + <usize> len + 1;
-		if (load<u16>(off) == load<u16>(off - delta)) priceLiteralRep0(p, pos, stateAfterLongRep(optState), r, len, delta, l2, base + load<i32>(row + ((<usize> (len - 2)) << 2)));
+		if (load<u16>(off) == load<u16>(off - delta)) priceLitRep0(p, pos, stateAfterLongRep(optState), r, len, delta, l2, base + load<i32>(row + ((<usize> (len - 2)) << 2)));
 	}
 	return start;
 }
@@ -687,7 +687,7 @@ function calcNormalMatchPrices(c: usize, p: usize, pos: i32, posState: i32, avai
 		const l2 = min(avail - ml - 1, niceLen);
 		if (l2 >= 2) {
 			const off = p + <usize> ml + 1, delta: usize = <usize> (dist + 1);
-			if (load<u16>(off) == load<u16>(off - delta)) priceLiteralRep0(p, pos, stateAfterMatch(optState), dist + 4, ml, delta, l2, price);
+			if (load<u16>(off) == load<u16>(off - delta)) priceLitRep0(p, pos, stateAfterMatch(optState), dist + 4, ml, delta, l2, price);
 		}
 		if (++m == count) return;
 	}
