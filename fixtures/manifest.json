@@ -4,7 +4,7 @@
 		"repository": "https://github.com/tukaani-project/xz-java",
 		"commit": "6925f81244a99d0ea4f3fd021938e2ee1e6de2eb"
 	},
-	"javaVersion": "openjdk version \"17.0.20.1\" 2026-08-18",
+	"javaVersion": "openjdk version \"21.0.13.1\" 2026-11-17 LTS",
 	"decoderMemLimitKiB": 524288,
 	"cells": [
 		{
@@ -1191,6 +1191,30 @@
 			"fixtureSha256": {
 				"marker": "fd9116370add632f4a7095b5a23f60e960716c4b5d7f6723f514c58f296ba179",
 				"plain": "0aaa1332b34222999b5b657520630d822390175dc551cd3b346a131b0f606e5d"
+			}
+		},
+		{
+			"id": "skewed-n-bt4-64",
+			"input": {
+				"builder": "skewed",
+				"size": 20000,
+				"seed": 5
+			},
+			"cfg": {
+				"dictSize": 1048576,
+				"mode": "normal",
+				"matchFinder": "bt4",
+				"niceLen": 64,
+				"depth": 0,
+				"lc": 3,
+				"lp": 0,
+				"pb": 2
+			},
+			"fittedDictSize": 24576,
+			"inputSha256": "31643229f66c6774e0f00ed123325bdd72ee66ac9ef5ea8a8685669e89e86b6f",
+			"fixtureSha256": {
+				"marker": "e7043cdd6abd724a7612ef435b77104c05b901fe49a4d80654462bbc58bc0810",
+				"plain": "9cea14b04b194eceb0d40073216eb9de4683ff07c1e1cc965c9d46c0ebda0595"
 			}
 		},
 		{

@@ -28,6 +28,29 @@
  *   `pauseAt`, so that the async functions can call back while decoding.
  *   The Java code stops exactly at its window limit, in the middle of a
  *   match if need be (`LZDecoder.pendingLen`); nothing here needs that.
+ *
+ * Performance adaptations, argued in `docs/verification.md`: a run of
+ * literals and a whole match are one method each, which hold the range
+ * decoder's fields in local variables and decode every bit in place, as
+ * the Java code's `RangeDecoder.decodeBit` does. Engines optimize two
+ * methods of this size quickly; one loop over whole symbols ran up to 1.2
+ * times faster once optimized, but made the first call on Node slower than
+ * separate methods had been.
+ *
+ * A bit is decoded with a branch where its value is often predictable, and
+ * without one in the literal and distance trees, whose bits are close to
+ * random, so that a branch on them is often mispredicted. `decodeLiterals`
+ * selects with `mask`, which is -1 for a 1 bit and 0 for a 0 bit, and
+ * `decodeMatch` with `zero`, which is -1 for a 0 bit and 0 for a 1 bit. Each
+ * method was measured to be fastest with its own form.
+ *
+ * Neither method checks for the end of the input before reading a byte: a
+ * missing byte counts as 0, and `pos` past `input.length` throws before
+ * anything decoded from it is used.
+ *
+ * Both methods write out `isLiteralState` and the `stateAfter*` functions of
+ * `lzma-coder.ts`: calling them made decoding up to 6% slower on Node, and
+ * tables made from them did not recover all of it.
  */
 
 import type { LzDecoder } from "./lz-decoder.js";
@@ -38,42 +61,58 @@ import {
 	DIST_MODEL_START,
 	DIST_SLOT_BITS,
 	DIST_SLOT_OFFSET,
+	DIST_SLOTS,
 	distSpecialOffset,
 	getDistState,
+	HIGH_SYMBOLS,
 	IS_MATCH,
 	IS_REP,
-	IS_REP0,
 	IS_REP0_LONG,
-	IS_REP1,
-	IS_REP2,
 	LEN_CHOICE,
-	LEN_CHOICE2,
 	LEN_HIGH,
 	LEN_LOW,
 	LEN_MID,
-	LengthCoder,
+	LIT_LONGREP,
+	LIT_MATCH,
+	LIT_SHORTREP,
+	LIT_STATES,
 	LITERAL,
-	LiteralCoder,
-	LiteralSubcoder,
 	LOW_SYMBOLS,
 	LzmaCoder,
 	MATCH_LEN,
 	MATCH_LEN_MIN,
-	MID_SYMBOLS,
+	NONLIT_MATCH,
+	NONLIT_REP,
 	REP_LEN,
+	REPS,
+	SHORTREP_LIT_LIT,
+	STATES,
 } from "./lzma-coder.js";
+import {
+	BIT_MODEL_TOTAL,
+	BIT_MODEL_TOTAL_BITS,
+	MOVE_BITS,
+} from "./range-coder.js";
 import type { RangeDecoder } from "./range-decoder.js";
+
+/*
+ * The two updates of a probability as one expression, shifted right by
+ * `MOVE_BITS`: `PROB_ONE_STEP - prob` gives the change for a 1 bit, and the
+ * same plus `PROB_ZERO_STEP`, which is `BIT_MODEL_TOTAL - prob`, that for a
+ * 0 bit.
+ */
+const PROB_ONE_STEP = (1 << MOVE_BITS) - 1;
+const PROB_ZERO_STEP = BIT_MODEL_TOTAL - PROB_ONE_STEP;
 
 /** Distance value that marks the end of the stream (0xFFFFFFFF as int32). */
 const END_MARKER_DIST = -1;
 
 export class LzmaDecoder extends LzmaCoder {
-	// Package-private in Java: the literal subdecoders read these.
-	readonly lz: LzDecoder;
-	readonly rc: RangeDecoder;
-	private readonly literalDecoder: LiteralDecoder;
-	private readonly matchLenDecoder = new LengthDecoder(this.probs, MATCH_LEN);
-	private readonly repLenDecoder = new LengthDecoder(this.probs, REP_LEN);
+	private readonly lz: LzDecoder;
+	private readonly rc: RangeDecoder;
+	private readonly lc: number;
+	private readonly literalPosMask: number;
+	private state = 0;
 
 	/** Bytes decoded so far; for LZMA2, since the last dictionary reset. */
 	outPos = 0;
@@ -86,8 +125,14 @@ export class LzmaDecoder extends LzmaCoder {
 		super(lc, lp, pb, probs);
 		this.lz = lz;
 		this.rc = rc;
-		this.literalDecoder = new LiteralDecoder(this, lc, lp);
+		this.lc = lc;
+		this.literalPosMask = (1 << lp) - 1;
 		this.reset();
+	}
+
+	override reset(): void {
+		this.state = 0;
+		super.reset();
 	}
 
 	/**
@@ -113,28 +158,26 @@ export class LzmaDecoder extends LzmaCoder {
 		let endMarker = false;
 
 		while (this.outPos < stopAt && rc.pos <= inLimit) {
-			const posState = this.outPos & this.posMask;
-
-			if (rc.decodeBit(this.probs, IS_MATCH + (this.state.get() << 4) + posState) === 0) {
-				this.literalDecoder.decode();
-				++this.outPos;
-			} else {
-				const len = rc.decodeBit(this.probs, IS_REP + this.state.get()) === 0
-					? this.decodeMatch(posState)
-					: this.decodeRepMatch(posState);
-
-				if (this.endMarkerDetected()) {
-					endMarker = true;
-					break;
-				}
-
-				if (len > outLimit - this.outPos) {
-					throw new Error("Corrupted input: data exceeds the declared size");
-				}
-
-				lz.repeat(this.reps[0], len);
-				this.outPos += len;
+			if (!this.decodeLiterals(stopAt, inLimit)) {
+				continue;
 			}
+
+			const len = this.decodeMatch(this.outPos & this.posMask);
+			if (rc.pos > rc.input.length) {
+				throw new Error("Truncated input");
+			}
+
+			if (this.endMarkerDetected()) {
+				endMarker = true;
+				break;
+			}
+
+			if (len > outLimit - this.outPos) {
+				throw new Error("Corrupted input: data exceeds the declared size");
+			}
+
+			lz.repeat(this.reps[0], len);
+			this.outPos += len;
 		}
 
 		rc.normalize();
@@ -142,136 +185,354 @@ export class LzmaDecoder extends LzmaCoder {
 		return endMarker;
 	}
 
-	private decodeMatch(posState: number): number {
-		this.state.updateMatch();
+	/**
+	 * Decodes literals up to the next match, and the bit that announces it.
+	 * It returns early at the end of the dictionary buffer, whose positions
+	 * then change.
+	 *
+	 * @returns `true` if a match follows
+	 */
+	private decodeLiterals(stopAt: number, inLimit: number): boolean {
+		const { lz, rc, probs, posMask, lc, literalPosMask } = this;
+		const rep0 = this.reps[0];
+		let state = this.state;
+		const input = rc.input;
+		let range = rc.range;
+		let code = rc.code;
+		let pos = rc.pos;
+		let index: number;
+		let prob: number;
+		let bound: number;
+		let bit: number;
+		let mask: number;
 
-		this.reps[3] = this.reps[2];
-		this.reps[2] = this.reps[1];
-		this.reps[1] = this.reps[0];
+		const buf = lz.buf;
+		let lzPos = lz.pos;
+		let prevByte = lz.getByte(0);
 
-		const len = this.matchLenDecoder.decode(this.rc, posState);
-		const distSlot = this.rc.decodeBitTree(this.probs, DIST_SLOT_OFFSET + (getDistState(len) << DIST_SLOT_BITS), DIST_SLOT_BITS);
+		// `outPos` minus `lzPos`, which stays the same in one buffer; the
+		// position masks need only its low 4 bits.
+		const outBase = this.outPos - lzPos;
+		const posOffset = outBase & 0xF;
+		const stopPos = Math.min(buf.length, stopAt - outBase);
+		const stopInput = Math.min(inLimit, input.length);
+		let isMatch = false;
 
-		if (distSlot < DIST_MODEL_START) {
-			this.reps[0] = distSlot;
-		} else {
-			const limit = (distSlot >> 1) - 1;
-			this.reps[0] = (2 | (distSlot & 1)) << limit;
-
-			if (distSlot < DIST_MODEL_END) {
-				this.reps[0] |= this.rc.decodeReverseBitTree(this.probs, distSpecialOffset(distSlot, this.reps[0]), limit);
-			} else {
-				this.reps[0] |= this.rc.decodeDirectBits(limit - ALIGN_BITS) << ALIGN_BITS;
-				this.reps[0] |= this.rc.decodeReverseBitTree(this.probs, DIST_ALIGN, ALIGN_BITS);
+		while (lzPos < stopPos && pos <= stopInput) {
+			const outPos = lzPos + posOffset;
+			index = IS_MATCH + (state << 4) + (outPos & posMask);
+			prob = probs[index];
+			if (range >>> 24 === 0) {
+				code = (code << 8) | input[pos++];
+				range <<= 8;
 			}
-		}
 
-		return len;
-	}
-
-	private decodeRepMatch(posState: number): number {
-		if (this.rc.decodeBit(this.probs, IS_REP0 + this.state.get()) === 0) {
-			if (this.rc.decodeBit(this.probs, IS_REP0_LONG + (this.state.get() << 4) + posState) === 0) {
-				this.state.updateShortRep();
-				return 1;
+			bound = Math.imul(range >>> BIT_MODEL_TOTAL_BITS, prob);
+			if (code >>> 0 >= bound >>> 0) {
+				range = (range - bound) | 0;
+				code = (code - bound) | 0;
+				probs[index] = prob - (prob >>> MOVE_BITS);
+				isMatch = true;
+				break;
 			}
-		} else {
-			let tmp: number;
 
-			if (this.rc.decodeBit(this.probs, IS_REP1 + this.state.get()) === 0) {
-				tmp = this.reps[1];
-			} else {
-				if (this.rc.decodeBit(this.probs, IS_REP2 + this.state.get()) === 0) {
-					tmp = this.reps[2];
-				} else {
-					tmp = this.reps[3];
-					this.reps[3] = this.reps[2];
+			range = bound;
+			probs[index] = prob + ((BIT_MODEL_TOTAL - prob) >>> MOVE_BITS);
+
+			const literal = LITERAL + 0x300 * ((prevByte >> (8 - lc)) + ((outPos & literalPosMask) << lc));
+			let symbol = 1;
+
+			if (state >= LIT_STATES) {
+				let matchByte = buf[lzPos - rep0 - 1 + (rep0 < lzPos ? 0 : buf.length)];
+				let matchBit: number;
+
+				do {
+					matchByte <<= 1;
+					matchBit = matchByte & 0x100;
+					index = literal + 0x100 + matchBit + symbol;
+					prob = probs[index];
+					if (range >>> 24 === 0) {
+						code = (code << 8) | input[pos++];
+						range <<= 8;
+					}
+
+					bound = Math.imul(range >>> BIT_MODEL_TOTAL_BITS, prob);
+					if (code >>> 0 < bound >>> 0) {
+						range = bound;
+						probs[index] = prob + ((BIT_MODEL_TOTAL - prob) >>> MOVE_BITS);
+						symbol <<= 1;
+						if (matchBit !== 0) break;
+					} else {
+						range = (range - bound) | 0;
+						code = (code - bound) | 0;
+						probs[index] = prob - (prob >>> MOVE_BITS);
+						symbol = (symbol << 1) | 1;
+						if (matchBit === 0) break;
+					}
+				} while (symbol < 0x100);
+			}
+
+			while (symbol < 0x100) {
+				index = literal + symbol;
+				prob = probs[index];
+				if (range >>> 24 === 0) {
+					code = (code << 8) | input[pos++];
+					range <<= 8;
 				}
 
-				this.reps[2] = this.reps[1];
+				bound = Math.imul(range >>> BIT_MODEL_TOTAL_BITS, prob);
+				bit = +(code >>> 0 >= bound >>> 0);
+				mask = -bit;
+				range = (bound + (((range - (bound << 1)) | 0) & mask)) | 0;
+				code = (code - (bound & mask)) | 0;
+				probs[index] = prob + (((BIT_MODEL_TOTAL - prob) - (mask & PROB_ZERO_STEP)) >> MOVE_BITS);
+				symbol = (symbol << 1) | bit;
 			}
 
-			this.reps[1] = this.reps[0];
-			this.reps[0] = tmp;
+			prevByte = symbol & 0xFF;
+			buf[lzPos++] = prevByte;
+			if (state <= SHORTREP_LIT_LIT) {
+				state = 0;
+			} else if (state <= LIT_SHORTREP) {
+				state -= 3;
+			} else {
+				state -= 6;
+			}
 		}
 
-		this.state.updateLongRep();
+		if (pos > input.length) {
+			throw new Error("Truncated input");
+		}
 
-		return this.repLenDecoder.decode(this.rc, posState);
-	}
-}
+		this.state = state;
+		rc.range = range;
+		rc.code = code;
+		rc.pos = pos;
+		lz.pos = lzPos;
+		this.outPos = outBase + lzPos;
 
-class LiteralDecoder extends LiteralCoder {
-	private readonly decoder: LzmaDecoder;
-	private readonly subdecoders: LiteralSubdecoder[];
+		if (lzPos === buf.length) {
+			lz.onBufferEnd();
+		}
 
-	constructor(decoder: LzmaDecoder, lc: number, lp: number) {
-		super(lc, lp);
-		this.decoder = decoder;
-
-		this.subdecoders = Array.from(
-			{ length: 1 << (lc + lp) },
-			(_, i) => new LiteralSubdecoder(decoder, LITERAL + 0x300 * i),
-		);
+		return isMatch;
 	}
 
-	decode(): void {
-		const decoder = this.decoder;
-		// The Java code reads the position bits from the dictionary
-		// position; `outPos` is equivalent (see the module comment).
-		const i = this.getSubcoderIndex(decoder.lz.getByte(0), decoder.outPos);
-		this.subdecoders[i].decode();
-	}
-}
+	/**
+	 * Decodes a match after the bit that announces it: the Java code's
+	 * `decodeMatch`, `decodeRepMatch` and `LengthDecoder.decode`.
+	 *
+	 * @returns the match length; the distance is in `reps[0]`
+	 */
+	private decodeMatch(posState: number): number {
+		const { rc, probs, reps } = this;
+		const state = this.state;
+		const input = rc.input;
+		let range = rc.range;
+		let code = rc.code;
+		let pos = rc.pos;
+		let index: number;
+		let prob: number;
+		let bound: number;
+		let zero: number;
 
-class LiteralSubdecoder extends LiteralSubcoder {
-	private readonly decoder: LzmaDecoder;
+		// 0 for a match with a new distance, 1 to 4 for `reps[repCount - 1]`.
+		// The bits that select it are in tables of `STATES` entries, one
+		// after another: isRep, isRep0, isRep1 and isRep2.
+		let repCount = 0;
+		do {
+			index = IS_REP + repCount * STATES + state;
+			prob = probs[index];
+			if (range >>> 24 === 0) {
+				code = (code << 8) | input[pos++];
+				range <<= 8;
+			}
 
-	constructor(decoder: LzmaDecoder, literalOffset: number) {
-		super(decoder.probs, literalOffset);
-		this.decoder = decoder;
-	}
+			bound = Math.imul(range >>> BIT_MODEL_TOTAL_BITS, prob);
+			if (code >>> 0 < bound >>> 0) {
+				range = bound;
+				probs[index] = prob + ((BIT_MODEL_TOTAL - prob) >>> MOVE_BITS);
+				break;
+			}
 
-	decode(): void {
-		const decoder = this.decoder;
-		const rc = decoder.rc;
-		const probs = this.probs;
-		let symbol = 1;
+			range = (range - bound) | 0;
+			code = (code - bound) | 0;
+			probs[index] = prob - (prob >>> MOVE_BITS);
+			++repCount;
+		} while (repCount < REPS);
 
-		if (decoder.state.isLiteral()) {
-			do {
-				symbol = (symbol << 1) | rc.decodeBit(probs, this.literalOffset + symbol);
-			} while (symbol < 0x100);
+		let lenCoder = REP_LEN;
+		if (repCount === 0) {
+			lenCoder = MATCH_LEN;
+			reps[3] = reps[2];
+			reps[2] = reps[1];
+			reps[1] = reps[0];
+			this.state = state < LIT_STATES ? LIT_MATCH : NONLIT_MATCH;
+		} else if (repCount === 1) {
+			index = IS_REP0_LONG + (state << 4) + posState;
+			prob = probs[index];
+			if (range >>> 24 === 0) {
+				code = (code << 8) | input[pos++];
+				range <<= 8;
+			}
+
+			bound = Math.imul(range >>> BIT_MODEL_TOTAL_BITS, prob);
+			if (code >>> 0 < bound >>> 0) {
+				range = bound;
+				probs[index] = prob + ((BIT_MODEL_TOTAL - prob) >>> MOVE_BITS);
+
+				rc.range = range;
+				rc.code = code;
+				rc.pos = pos;
+				this.state = state < LIT_STATES ? LIT_SHORTREP : NONLIT_REP;
+
+				return 1;
+			}
+
+			range = (range - bound) | 0;
+			code = (code - bound) | 0;
+			probs[index] = prob - (prob >>> MOVE_BITS);
+			this.state = state < LIT_STATES ? LIT_LONGREP : NONLIT_REP;
 		} else {
-			let matchByte = decoder.lz.getByte(decoder.reps[0]);
-			let offset = 0x100;
-			let matchBit: number;
-			let bit: number;
+			const rep = reps[repCount - 1];
+			for (let i = repCount - 1; i > 0; --i) {
+				reps[i] = reps[i - 1];
+			}
+			reps[0] = rep;
+			this.state = state < LIT_STATES ? LIT_LONGREP : NONLIT_REP;
+		}
 
+		// The tree of the length: 0 for low, 1 for mid, 2 for high
+		let lenTree = 0;
+		do {
+			index = lenCoder + LEN_CHOICE + lenTree;
+			prob = probs[index];
+			if (range >>> 24 === 0) {
+				code = (code << 8) | input[pos++];
+				range <<= 8;
+			}
+
+			bound = Math.imul(range >>> BIT_MODEL_TOTAL_BITS, prob);
+			if (code >>> 0 < bound >>> 0) {
+				range = bound;
+				probs[index] = prob + ((BIT_MODEL_TOTAL - prob) >>> MOVE_BITS);
+				break;
+			}
+
+			range = (range - bound) | 0;
+			code = (code - bound) | 0;
+			probs[index] = prob - (prob >>> MOVE_BITS);
+			++lenTree;
+		} while (lenTree < 2);
+
+		let tree = lenCoder + LEN_HIGH;
+		let treeSize = HIGH_SYMBOLS;
+		if (lenTree < 2) {
+			tree = lenCoder + (lenTree === 0 ? LEN_LOW : LEN_MID) + posState * LOW_SYMBOLS;
+			treeSize = LOW_SYMBOLS;
+		}
+
+		let symbol = 1;
+		do {
+			index = tree + symbol;
+			prob = probs[index];
+			if (range >>> 24 === 0) {
+				code = (code << 8) | input[pos++];
+				range <<= 8;
+			}
+
+			bound = Math.imul(range >>> BIT_MODEL_TOTAL_BITS, prob);
+			if (code >>> 0 < bound >>> 0) {
+				range = bound;
+				probs[index] = prob + ((BIT_MODEL_TOTAL - prob) >>> MOVE_BITS);
+				symbol <<= 1;
+			} else {
+				range = (range - bound) | 0;
+				code = (code - bound) | 0;
+				probs[index] = prob - (prob >>> MOVE_BITS);
+				symbol = (symbol << 1) | 1;
+			}
+		} while (symbol < treeSize);
+
+		const len = MATCH_LEN_MIN + lenTree * LOW_SYMBOLS + symbol - treeSize;
+
+		if (repCount === 0) {
+			tree = DIST_SLOT_OFFSET + (getDistState(len) << DIST_SLOT_BITS);
+			symbol = 1;
 			do {
-				matchByte <<= 1;
-				matchBit = matchByte & offset;
-				bit = rc.decodeBit(probs, this.literalOffset + offset + matchBit + symbol);
-				symbol = (symbol << 1) | bit;
-				offset &= (0 - bit) ^ ~matchBit;
-			} while (symbol < 0x100);
+				index = tree + symbol;
+				prob = probs[index];
+				if (range >>> 24 === 0) {
+					code = (code << 8) | input[pos++];
+					range <<= 8;
+				}
+
+				bound = Math.imul(range >>> BIT_MODEL_TOTAL_BITS, prob);
+				zero = +(code >>> 0 >= bound >>> 0) - 1;
+				range = (range - bound) | 0;
+				range = (range + ((bound - range) & zero)) | 0;
+				code = (code - (bound & ~zero)) | 0;
+				probs[index] = prob + (((zero & PROB_ZERO_STEP) + PROB_ONE_STEP - prob) >> MOVE_BITS);
+				symbol = (symbol << 1) + 1 + zero;
+			} while (symbol < DIST_SLOTS);
+
+			const distSlot = symbol - DIST_SLOTS;
+			let dist = distSlot;
+
+			if (distSlot >= DIST_MODEL_START) {
+				let limit = (distSlot >> 1) - 1;
+				dist = (2 | (distSlot & 1)) << limit;
+
+				if (distSlot < DIST_MODEL_END) {
+					tree = distSpecialOffset(distSlot, dist);
+				} else {
+					let direct = 0;
+					limit -= ALIGN_BITS;
+					do {
+						if (range >>> 24 === 0) {
+							code = (code << 8) | input[pos++];
+							range <<= 8;
+						}
+
+						range >>>= 1;
+						const t = (code - range) >>> 31;
+						code = (code - (range & (t - 1))) | 0;
+						direct = (direct << 1) | (1 - t);
+					} while (--limit !== 0);
+
+					dist |= direct << ALIGN_BITS;
+					tree = DIST_ALIGN;
+					limit = ALIGN_BITS;
+				}
+
+				symbol = 1;
+				let i = 0;
+				do {
+					index = tree + symbol;
+					prob = probs[index];
+					if (range >>> 24 === 0) {
+						code = (code << 8) | input[pos++];
+						range <<= 8;
+					}
+
+					bound = Math.imul(range >>> BIT_MODEL_TOTAL_BITS, prob);
+					zero = +(code >>> 0 >= bound >>> 0) - 1;
+					range = (range - bound) | 0;
+					range = (range + ((bound - range) & zero)) | 0;
+					code = (code - (bound & ~zero)) | 0;
+					probs[index] = prob + (((zero & PROB_ZERO_STEP) + PROB_ONE_STEP - prob) >> MOVE_BITS);
+					symbol = (symbol << 1) + 1 + zero;
+					dist |= (1 + zero) << i;
+				} while (++i < limit);
+			}
+
+			reps[0] = dist;
 		}
 
-		decoder.lz.putByte(symbol & 0xFF);
-		decoder.state.updateLiteral();
-	}
-}
+		rc.range = range;
+		rc.code = code;
+		rc.pos = pos;
 
-class LengthDecoder extends LengthCoder {
-	decode(rc: RangeDecoder, posState: number): number {
-		if (rc.decodeBit(this.probs, this.coder + LEN_CHOICE) === 0) {
-			return rc.decodeBitTree(this.probs, this.coder + LEN_LOW + posState * LOW_SYMBOLS, 3) + MATCH_LEN_MIN;
-		}
-
-		if (rc.decodeBit(this.probs, this.coder + LEN_CHOICE2) === 0) {
-			return rc.decodeBitTree(this.probs, this.coder + LEN_MID + posState * MID_SYMBOLS, 3) + MATCH_LEN_MIN + LOW_SYMBOLS;
-		}
-
-		return rc.decodeBitTree(this.probs, this.coder + LEN_HIGH, 8) + MATCH_LEN_MIN + LOW_SYMBOLS + MID_SYMBOLS;
+		return len;
 	}
 }

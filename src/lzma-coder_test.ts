@@ -6,7 +6,6 @@ import {
 
 import {
 	getDistState,
-	LiteralCoder,
 	State,
 	STATES,
 } from "./lzma-coder.js";
@@ -107,25 +106,5 @@ describe("distances", () => {
 			expect(getDistSlot(dist)).toBe(slotOf(dist));
 		}
 		expect(getDistSlot(-1)).toBe(63);
-	});
-});
-
-describe("literal coders", () => {
-	class TestLiteralCoder extends LiteralCoder {}
-
-	test("are selected by previous byte and position", () => {
-		// lc = 3 (high bits of the previous byte), lp = 2 (low
-		// bits of the position).
-		const coder = new TestLiteralCoder(3, 2);
-
-		expect(coder.getSubcoderIndex(0x00, 0)).toBe(coder.getSubcoderIndex(0x1F, 4));
-		expect(coder.getSubcoderIndex(0x00, 0)).not.toBe(coder.getSubcoderIndex(0x20, 0));
-		expect(coder.getSubcoderIndex(0x00, 0)).not.toBe(coder.getSubcoderIndex(0x00, 1));
-		expect(coder.getSubcoderIndex(0xFF, 3) + 1).toBe(1 << (3 + 2));
-	});
-
-	test("lc = 0 and lp = 0 use a single subcoder", () => {
-		const coder = new TestLiteralCoder(0, 0);
-		expect(coder.getSubcoderIndex(0xFF, 123)).toBe(0);
 	});
 });

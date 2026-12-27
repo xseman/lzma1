@@ -45,8 +45,6 @@ import {
 	LEN_MID,
 	LengthCoder,
 	LITERAL,
-	LiteralCoder,
-	LiteralSubcoder,
 	LOW_SYMBOLS,
 	LzmaCoder,
 	MATCH_LEN,
@@ -62,8 +60,9 @@ import {
 	type Probs,
 } from "./range-coder.js";
 import {
+	BIT_PRICES,
 	getBitPrice,
-	getBitTreePrice,
+	getBitTreePrices,
 	getDirectBitsPrice,
 	getReverseBitTreePrice,
 	type RangeEncoder,
@@ -96,6 +95,7 @@ export interface LzmaEncoderConfig {
 }
 
 export abstract class LzmaEncoder extends LzmaCoder {
+	readonly state = new State();
 	private rc: RangeEncoder;
 	readonly lz: LzEncoder;
 	readonly literalEncoder: LiteralEncoder;
@@ -111,9 +111,9 @@ export abstract class LzmaEncoder extends LzmaCoder {
 	private alignModelUsed = false;
 
 	private readonly distSlotPricesSize: number;
-	private readonly distSlotPrices: Int32Array[];
-	private readonly fullDistPrices = newPriceArray(DIST_STATES, FULL_DISTANCES);
-	private readonly alignPrices = new Int32Array(ALIGN_SIZE);
+	protected readonly distSlotPrices = new Int32Array(DIST_STATES * DIST_SLOTS);
+	protected readonly fullDistPrices = new Int32Array(DIST_STATES * FULL_DISTANCES);
+	protected readonly alignPrices = new Int32Array(ALIGN_SIZE);
 
 	/**
 	 * Symbol chosen by `getNextSymbol()`:
@@ -134,7 +134,6 @@ export abstract class LzmaEncoder extends LzmaCoder {
 		this.repLenEncoder = new LengthEncoder(this.probs, REP_LEN, config.pb, config.niceLen);
 
 		this.distSlotPricesSize = getDistSlot(config.dictSize - 1) + 1;
-		this.distSlotPrices = newPriceArray(DIST_STATES, this.distSlotPricesSize);
 
 		this.reset();
 	}
@@ -170,6 +169,7 @@ export abstract class LzmaEncoder extends LzmaCoder {
 
 	override reset(): void {
 		super.reset();
+		this.state.reset();
 		this.matchLenEncoder.reset();
 		this.repLenEncoder.reset();
 		this.distPriceCount = 0;
@@ -324,40 +324,47 @@ export abstract class LzmaEncoder extends LzmaCoder {
 		this.lz.skip(len);
 	}
 
+	/** The price of the bit that says a literal follows. */
+	getAnyLiteralPrice(state: number, posState: number): number {
+		return BIT_PRICES[this.probs[IS_MATCH + (state << 4) + posState] >>> 4];
+	}
+
 	getAnyMatchPrice(state: number, posState: number): number {
-		return getBitPrice(this.probs[IS_MATCH + (state << 4) + posState], 1);
+		return BIT_PRICES[128 | (this.probs[IS_MATCH + (state << 4) + posState] >>> 4)];
 	}
 
 	getNormalMatchPrice(anyMatchPrice: number, state: number): number {
 		return anyMatchPrice
-			+ getBitPrice(this.probs[IS_REP + state], 0);
+			+ BIT_PRICES[this.probs[IS_REP + state] >>> 4];
 	}
 
 	getAnyRepPrice(anyMatchPrice: number, state: number): number {
 		return anyMatchPrice
-			+ getBitPrice(this.probs[IS_REP + state], 1);
+			+ BIT_PRICES[128 | (this.probs[IS_REP + state] >>> 4)];
 	}
 
 	getShortRepPrice(anyRepPrice: number, state: number, posState: number): number {
+		const probs = this.probs;
 		return anyRepPrice
-			+ getBitPrice(this.probs[IS_REP0 + state], 0)
-			+ getBitPrice(this.probs[IS_REP0_LONG + (state << 4) + posState], 0);
+			+ BIT_PRICES[probs[IS_REP0 + state] >>> 4]
+			+ BIT_PRICES[probs[IS_REP0_LONG + (state << 4) + posState] >>> 4];
 	}
 
 	getLongRepPrice(anyRepPrice: number, rep: number, state: number, posState: number): number {
+		const probs = this.probs;
 		let price = anyRepPrice;
 
 		if (rep === 0) {
-			price += getBitPrice(this.probs[IS_REP0 + state], 0)
-				+ getBitPrice(this.probs[IS_REP0_LONG + (state << 4) + posState], 1);
+			price += BIT_PRICES[probs[IS_REP0 + state] >>> 4]
+				+ BIT_PRICES[128 | (probs[IS_REP0_LONG + (state << 4) + posState] >>> 4)];
 		} else {
-			price += getBitPrice(this.probs[IS_REP0 + state], 1);
+			price += BIT_PRICES[128 | (probs[IS_REP0 + state] >>> 4)];
 
 			if (rep === 1) {
-				price += getBitPrice(this.probs[IS_REP1 + state], 0);
+				price += BIT_PRICES[probs[IS_REP1 + state] >>> 4];
 			} else {
-				price += getBitPrice(this.probs[IS_REP1 + state], 1)
-					+ getBitPrice(this.probs[IS_REP2 + state], rep - 2);
+				price += BIT_PRICES[128 | (probs[IS_REP1 + state] >>> 4)]
+					+ BIT_PRICES[((rep - 2) << 7) | (probs[IS_REP2 + state] >>> 4)];
 			}
 		}
 
@@ -373,21 +380,13 @@ export abstract class LzmaEncoder extends LzmaCoder {
 
 	getDistPrice(distState: number, dist: number): number {
 		if (dist < FULL_DISTANCES) {
-			return this.fullDistPrices[distState][dist];
+			return this.fullDistPrices[(distState << 7) + dist];
 		}
 
 		// Note that distSlotPrices includes also
 		// the price of direct bits.
-		const distSlot = getDistSlot(dist);
-
-		return this.distSlotPrices[distState][distSlot]
+		return this.distSlotPrices[(distState << 6) + getDistSlot(dist)]
 			+ this.alignPrices[dist & ALIGN_MASK];
-	}
-
-	getMatchAndLenPrice(normalMatchPrice: number, dist: number, len: number, posState: number): number {
-		return normalMatchPrice
-			+ this.matchLenEncoder.getPrice(len, posState)
-			+ this.getDistPrice(getDistState(len), dist);
 	}
 
 	private updateDistPrices(): void {
@@ -398,10 +397,8 @@ export abstract class LzmaEncoder extends LzmaCoder {
 		} else {
 			// The models still have their initial probabilities.
 			const initial = getInitialPrices();
-			for (let distState = 0; distState < DIST_STATES; ++distState) {
-				this.distSlotPrices[distState].set(initial.distSlotPrices[distState].subarray(0, this.distSlotPricesSize));
-				this.fullDistPrices[distState].set(initial.fullDistPrices[distState]);
-			}
+			this.distSlotPrices.set(initial.distSlotPrices);
+			this.fullDistPrices.set(initial.fullDistPrices);
 		}
 	}
 
@@ -434,19 +431,20 @@ export abstract class LzmaEncoder extends LzmaCoder {
 	}
 }
 
-function computeDistPrices(probs: Probs, distSlotPricesSize: number, distSlotPrices: Int32Array[], fullDistPrices: Int32Array[]): void {
+function computeDistPrices(probs: Probs, distSlotPricesSize: number, distSlotPrices: Int32Array, fullDistPrices: Int32Array): void {
 	for (let distState = 0; distState < DIST_STATES; ++distState) {
-		for (let distSlot = 0; distSlot < distSlotPricesSize; ++distSlot) {
-			distSlotPrices[distState][distSlot] = getBitTreePrice(probs, DIST_SLOT_OFFSET + (distState << DIST_SLOT_BITS), DIST_SLOT_BITS, distSlot);
-		}
+		const slotRow = distState << 6;
+		const fullRow = distState << 7;
+
+		getBitTreePrices(probs, DIST_SLOT_OFFSET + (distState << DIST_SLOT_BITS), DIST_SLOT_BITS, 0, distSlotPrices, slotRow, distSlotPricesSize);
 
 		for (let distSlot = DIST_MODEL_END; distSlot < distSlotPricesSize; ++distSlot) {
 			const count = (distSlot >>> 1) - 1 - ALIGN_BITS;
-			distSlotPrices[distState][distSlot] += getDirectBitsPrice(count);
+			distSlotPrices[slotRow + distSlot] += getDirectBitsPrice(count);
 		}
 
 		for (let dist = 0; dist < DIST_MODEL_START; ++dist) {
-			fullDistPrices[distState][dist] = distSlotPrices[distState][dist];
+			fullDistPrices[fullRow + dist] = distSlotPrices[slotRow + dist];
 		}
 	}
 
@@ -461,7 +459,7 @@ function computeDistPrices(probs: Probs, distSlotPricesSize: number, distSlotPri
 			const price = getReverseBitTreePrice(probs, distSpecialOffset(distSlot, base), footerBits, distReduced);
 
 			for (let distState = 0; distState < DIST_STATES; ++distState) {
-				fullDistPrices[distState][dist] = distSlotPrices[distState][distSlot] + price;
+				fullDistPrices[(distState << 7) + dist] = distSlotPrices[(distState << 6) + distSlot] + price;
 			}
 
 			++dist;
@@ -479,130 +477,107 @@ function newPriceArray(count: number, size: number): Int32Array[] {
 	return Array.from({ length: count }, () => new Int32Array(size));
 }
 
-export class LiteralEncoder extends LiteralCoder {
+export class LiteralEncoder {
 	private readonly encoder: LzmaEncoder;
-	private readonly subencoders: LiteralSubencoder[];
+	private readonly probs: Probs;
+	private readonly posMask: number;
+	private readonly litLc: number;
+	private readonly lcShift: number;
+	private readonly litPosMask: number;
 
 	constructor(encoder: LzmaEncoder, lc: number, lp: number) {
-		super(lc, lp);
 		this.encoder = encoder;
-
-		this.subencoders = Array.from(
-			{ length: 1 << (lc + lp) },
-			(_, i) => new LiteralSubencoder(encoder, LITERAL + 0x300 * i),
-		);
+		this.probs = encoder.probs;
+		this.posMask = encoder.posMask;
+		this.litLc = lc;
+		this.lcShift = 8 - lc;
+		this.litPosMask = (1 << lp) - 1;
 	}
 
 	encodeInit(rc: RangeEncoder): void {
 		// When encoding the first byte of the stream, there is
 		// no previous byte in the dictionary so the encode function
 		// wouldn't work.
-		this.subencoders[0].encode(rc);
+		const encoder = this.encoder;
+		rc.encodeBitTree(this.probs, LITERAL, 8, encoder.lz.getByte(encoder.readAhead));
+		encoder.state.updateLiteral();
 	}
 
 	encode(rc: RangeEncoder): void {
 		const encoder = this.encoder;
-		const i = this.getSubcoderIndex(
-			encoder.lz.getByte(1 + encoder.readAhead),
-			encoder.lz.getPos() - encoder.readAhead,
-		);
-		this.subencoders[i].encode(rc);
-	}
-
-	getPrice(curByte: number, matchByte: number, prevByte: number, pos: number, state: number): number {
-		const encoder = this.encoder;
-		let price = getBitPrice(encoder.probs[IS_MATCH + (state << 4) + (pos & encoder.posMask)], 0);
-
-		const i = this.getSubcoderIndex(prevByte, pos);
-		price += isLiteralState(state)
-			? this.subencoders[i].getNormalPrice(curByte)
-			: this.subencoders[i].getMatchedPrice(curByte, matchByte);
-
-		return price;
-	}
-}
-
-class LiteralSubencoder extends LiteralSubcoder {
-	private readonly encoder: LzmaEncoder;
-
-	constructor(encoder: LzmaEncoder, literalOffset: number) {
-		super(encoder.probs, literalOffset);
-		this.encoder = encoder;
-	}
-
-	encode(rc: RangeEncoder): void {
-		const encoder = this.encoder;
-		const probs = this.probs;
-		let symbol = encoder.lz.getByte(encoder.readAhead) | 0x100;
+		const lz = encoder.lz;
+		const readAhead = encoder.readAhead;
+		const prevByte = lz.getByte(1 + readAhead);
+		const pos = lz.getPos() - readAhead;
+		const literalOffset = LITERAL + 0x300 * ((prevByte >> this.lcShift) + ((pos & this.litPosMask) << this.litLc));
+		const curByte = lz.getByte(readAhead);
 
 		if (encoder.state.isLiteral()) {
-			let subencoderIndex: number;
-			let bit: number;
-
-			do {
-				subencoderIndex = symbol >>> 8;
-				bit = (symbol >>> 7) & 1;
-				rc.encodeBit(probs, this.literalOffset + subencoderIndex, bit);
-				symbol <<= 1;
-			} while (symbol < 0x10000);
+			rc.encodeBitTree(this.probs, literalOffset, 8, curByte);
 		} else {
-			let matchByte = encoder.lz.getByte(encoder.reps[0] + 1 + encoder.readAhead);
-			let offset = 0x100;
-			let subencoderIndex: number;
-			let matchBit: number;
-			let bit: number;
-
-			do {
-				matchByte <<= 1;
-				matchBit = matchByte & offset;
-				subencoderIndex = offset + matchBit + (symbol >>> 8);
-				bit = (symbol >>> 7) & 1;
-				rc.encodeBit(probs, this.literalOffset + subencoderIndex, bit);
-				symbol <<= 1;
-				offset &= ~(matchByte ^ symbol);
-			} while (symbol < 0x10000);
+			const matchByte = lz.getByte(encoder.reps[0] + 1 + readAhead);
+			rc.encodeLiteralMatched(this.probs, literalOffset, curByte, matchByte);
 		}
 
 		encoder.state.updateLiteral();
 	}
 
-	getNormalPrice(symbol: number): number {
+	getPrice(curByte: number, matchByte: number, prevByte: number, pos: number, state: number): number {
 		const probs = this.probs;
-		let price = 0;
-		let subencoderIndex: number;
-		let bit: number;
+		let price = BIT_PRICES[probs[IS_MATCH + (state << 4) + (pos & this.posMask)] >>> 4];
+		const litOff = LITERAL + 0x300 * ((prevByte >> this.lcShift) + ((pos & this.litPosMask) << this.litLc));
+		let s = curByte | 0x100;
 
-		symbol |= 0x100;
+		if (isLiteralState(state)) {
+			return price
+				+ BIT_PRICES[(s & 0x80) | (probs[litOff + 1] >>> 4)]
+				+ BIT_PRICES[((s << 1) & 0x80) | (probs[litOff + (s >>> 7)] >>> 4)]
+				+ BIT_PRICES[((s << 2) & 0x80) | (probs[litOff + (s >>> 6)] >>> 4)]
+				+ BIT_PRICES[((s << 3) & 0x80) | (probs[litOff + (s >>> 5)] >>> 4)]
+				+ BIT_PRICES[((s << 4) & 0x80) | (probs[litOff + (s >>> 4)] >>> 4)]
+				+ BIT_PRICES[((s << 5) & 0x80) | (probs[litOff + (s >>> 3)] >>> 4)]
+				+ BIT_PRICES[((s << 6) & 0x80) | (probs[litOff + (s >>> 2)] >>> 4)]
+				+ BIT_PRICES[((s << 7) & 0x80) | (probs[litOff + (s >>> 1)] >>> 4)];
+		}
 
-		do {
-			subencoderIndex = symbol >>> 8;
-			bit = (symbol >>> 7) & 1;
-			price += getBitPrice(probs[this.literalOffset + subencoderIndex], bit);
-			symbol <<= 1;
-		} while (symbol < (0x100 << 8));
-
-		return price;
-	}
-
-	getMatchedPrice(symbol: number, matchByte: number): number {
-		const probs = this.probs;
-		let price = 0;
 		let offset = 0x100;
-		let subencoderIndex: number;
-		let matchBit: number;
-		let bit: number;
+		let m = matchByte << 1;
+		price += BIT_PRICES[(s & 0x80) | (probs[litOff + 0x100 + (m & 0x100) + 1] >>> 4)];
+		s <<= 1;
+		offset &= ~(m ^ s);
 
-		symbol |= 0x100;
+		m <<= 1;
+		price += BIT_PRICES[(s & 0x80) | (probs[litOff + offset + (m & offset) + (s >>> 8)] >>> 4)];
+		s <<= 1;
+		offset &= ~(m ^ s);
 
-		do {
-			matchByte <<= 1;
-			matchBit = matchByte & offset;
-			subencoderIndex = offset + matchBit + (symbol >>> 8);
-			bit = (symbol >>> 7) & 1;
-			price += getBitPrice(probs[this.literalOffset + subencoderIndex], bit);
-			symbol <<= 1;
-			offset &= ~(matchByte ^ symbol);
-		} while (symbol < (0x100 << 8));
+		m <<= 1;
+		price += BIT_PRICES[(s & 0x80) | (probs[litOff + offset + (m & offset) + (s >>> 8)] >>> 4)];
+		s <<= 1;
+		offset &= ~(m ^ s);
+
+		m <<= 1;
+		price += BIT_PRICES[(s & 0x80) | (probs[litOff + offset + (m & offset) + (s >>> 8)] >>> 4)];
+		s <<= 1;
+		offset &= ~(m ^ s);
+
+		m <<= 1;
+		price += BIT_PRICES[(s & 0x80) | (probs[litOff + offset + (m & offset) + (s >>> 8)] >>> 4)];
+		s <<= 1;
+		offset &= ~(m ^ s);
+
+		m <<= 1;
+		price += BIT_PRICES[(s & 0x80) | (probs[litOff + offset + (m & offset) + (s >>> 8)] >>> 4)];
+		s <<= 1;
+		offset &= ~(m ^ s);
+
+		m <<= 1;
+		price += BIT_PRICES[(s & 0x80) | (probs[litOff + offset + (m & offset) + (s >>> 8)] >>> 4)];
+		s <<= 1;
+		offset &= ~(m ^ s);
+
+		m <<= 1;
+		price += BIT_PRICES[(s & 0x80) | (probs[litOff + offset + (m & offset) + (s >>> 8)] >>> 4)];
 
 		return price;
 	}
@@ -692,33 +667,21 @@ export class LengthEncoder extends LengthCoder {
 }
 
 function computeLengthPrices(probs: Probs, coder: number, posState: number, prices: Int32Array): void {
-	let choice0Price = getBitPrice(probs[coder + LEN_CHOICE], 0);
+	const choice0Price = getBitPrice(probs[coder + LEN_CHOICE], 0);
+	getBitTreePrices(probs, coder + LEN_LOW + posState * LOW_SYMBOLS, 3, choice0Price, prices, 0, LOW_SYMBOLS);
 
-	let i = 0;
-	for (; i < LOW_SYMBOLS; ++i) {
-		prices[i] = choice0Price
-			+ getBitTreePrice(probs, coder + LEN_LOW + posState * LOW_SYMBOLS, 3, i);
-	}
+	const choice1Price = getBitPrice(probs[coder + LEN_CHOICE], 1);
+	const midPrice = choice1Price + getBitPrice(probs[coder + LEN_CHOICE2], 0);
+	getBitTreePrices(probs, coder + LEN_MID + posState * MID_SYMBOLS, 3, midPrice, prices, LOW_SYMBOLS, MID_SYMBOLS);
 
-	choice0Price = getBitPrice(probs[coder + LEN_CHOICE], 1);
-	let choice1Price = getBitPrice(probs[coder + LEN_CHOICE2], 0);
-
-	for (; i < LOW_SYMBOLS + MID_SYMBOLS; ++i) {
-		prices[i] = choice0Price + choice1Price
-			+ getBitTreePrice(probs, coder + LEN_MID + posState * MID_SYMBOLS, 3, i - LOW_SYMBOLS);
-	}
-
-	choice1Price = getBitPrice(probs[coder + LEN_CHOICE2], 1);
-
-	for (; i < prices.length; ++i) {
-		prices[i] = choice0Price + choice1Price
-			+ getBitTreePrice(probs, coder + LEN_HIGH, 8, i - LOW_SYMBOLS - MID_SYMBOLS);
-	}
+	const highStart = LOW_SYMBOLS + MID_SYMBOLS;
+	const highPrice = choice1Price + getBitPrice(probs[coder + LEN_CHOICE2], 1);
+	getBitTreePrices(probs, coder + LEN_HIGH, 8, highPrice, prices, highStart, prices.length - highStart);
 }
 
 interface InitialPrices {
-	distSlotPrices: Int32Array[];
-	fullDistPrices: Int32Array[];
+	distSlotPrices: Int32Array;
+	fullDistPrices: Int32Array;
 	alignPrices: Int32Array;
 	/** Prices of all lengths, the same for every length coder and position state. */
 	lengthPrices: Int32Array;
@@ -736,8 +699,8 @@ function getInitialPrices(): InitialPrices {
 		const probs = new Uint16Array(LITERAL);
 		initProbs(probs);
 
-		const distSlotPrices = newPriceArray(DIST_STATES, DIST_SLOTS);
-		const fullDistPrices = newPriceArray(DIST_STATES, FULL_DISTANCES);
+		const distSlotPrices = new Int32Array(DIST_STATES * DIST_SLOTS);
+		const fullDistPrices = new Int32Array(DIST_STATES * FULL_DISTANCES);
 		computeDistPrices(probs, DIST_SLOTS, distSlotPrices, fullDistPrices);
 
 		const alignPrices = new Int32Array(ALIGN_SIZE);

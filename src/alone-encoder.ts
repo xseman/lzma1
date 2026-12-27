@@ -68,7 +68,7 @@ export class AloneEncoder {
 
 		this.expectedSize = uncompressedSize;
 		this.endMarker = endMarker;
-		this.rc = new RangeEncoder(knownSize ? Math.min(uncompressedSize >>> 1, 1 << 20) + 64 : 1 << 16);
+		this.rc = new RangeEncoder(knownSize ? Math.min(uncompressedSize >>> 1, 1 << 20) + 128 : 1 << 16);
 		this.rc.writeBytes(encodeHeader({
 			lc: options.lc,
 			lp: options.lp,
